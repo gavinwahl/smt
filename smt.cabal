@@ -1,0 +1,22 @@
+cabal-version: 3.0
+name:          smt
+version:       0.1.0
+synopsis:      A very simple SMT solver
+build-type:    Simple
+
+common shared
+  default-language: GHC2021
+  ghc-options:      -Wall
+  build-depends:    base
+
+library
+  import:          shared
+  hs-source-dirs:  src
+  exposed-modules: Smt
+
+test-suite smt
+  import:         shared
+  type:           exitcode-stdio-1.0
+  hs-source-dirs: test
+  main-is:        Main.hs
+  build-depends:  smt, hspec, QuickCheck
