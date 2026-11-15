@@ -1,0 +1,11 @@
+cabal-version: 3.0
+name:          repl-print
+version:       0.1.0
+synopsis:      A ghci printer that shows lists one element per line
+build-type:    Simple
+
+library
+  default-language: GHC2021
+  ghc-options:      -Wall
+  build-depends:    base
+  exposed-modules:  Repl

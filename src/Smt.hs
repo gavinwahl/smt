@@ -1,10 +1,9 @@
 module Smt where
 import Data.List (nub, find, intercalate)
-import Control.Monad (replicateM, forM, forM_, when, unless)
+import Control.Monad (replicateM, forM, forM_, when)
 import Data.Maybe
 import Control.Applicative ((<|>))
 import Control.Monad.State
-import Debug.Trace (traceShow, traceShowM)
 import qualified Data.Map as Map
 import Data.Tuple (swap)
 import Data.STRef
@@ -51,15 +50,15 @@ eval (And f1 f2) env = eval f1 env && eval f2 env
 eval (Or f1 f2) env = eval f1 env || eval f2 env
 eval (Const b) _ = b
 
-variables :: (Eq v) => Formula v -> [v]
-variables (Var x) = [x]
-variables (Not f) = variables f
-variables (And f1 f2) = nub $ variables f1 ++ variables f2
-variables (Or f1 f2) = nub $ variables f1 ++ variables f2
-variables (Const _) = []
+formulaVariables :: (Eq v) => Formula v -> [v]
+formulaVariables (Var x) = [x]
+formulaVariables (Not f) = formulaVariables f
+formulaVariables (And f1 f2) = nub $ formulaVariables f1 ++ formulaVariables f2
+formulaVariables (Or f1 f2) = nub $ formulaVariables f1 ++ formulaVariables f2
+formulaVariables (Const _) = []
 
-assignments :: [v] -> [[(v, Bool)]]
-assignments xs = map (zip xs) bools
+allAssignments :: [v] -> [[(v, Bool)]]
+allAssignments xs = map (zip xs) bools
   where n = length xs
         bools = replicateM n [True, False]
 
@@ -67,14 +66,13 @@ solve :: (Eq v) => Formula v -> Maybe [(v, Bool)]
 solve = listToMaybe . solutions
 
 solutions :: (Eq v) => Formula v -> [[(v, Bool)]]
-solutions f = filter (eval f . assignmentToEnv) allAssignments
-  where allAssignments = assignments (variables f)
+solutions f = filter (eval f . assignmentToEnv) (allAssignments (formulaVariables f))
 
 assignmentToEnv :: (Eq v) => [(v, Bool)] -> Env v
 assignmentToEnv assignment x = fromJust $ lookup x assignment
 
 data Literal v = Literal Bool v
-    deriving (Eq)
+    deriving (Eq, Ord)
 
 newtype Clause v = Clause [Literal v]
     deriving (Eq)
@@ -122,17 +120,15 @@ literalAssign literal@(Literal polarity var) (CNF clauses) =
     removeNegation (Clause literals) = Clause $ filter (/= Literal (not polarity) var) literals
 
 
-dpll :: (Eq v, Ord v) => CNF v -> Maybe [Literal v]
+dpll :: (Ord v) => CNF v -> Maybe [Literal v]
 dpll formula
   | any isEmpty clauses = Nothing
   | otherwise = if null variables then Just forced else let var = minimum variables in
                branch (Literal True var) <|> branch (Literal False var)
   where branch literal = fmap ((literal:forced)++) (dpll (literalAssign literal simplified))
         isEmpty (Clause literals) = null literals
-        (forced, simplified@(CNF clauses)) = let result = unitPropagation formula
-                                                in result
+        (forced, simplified@(CNF clauses)) = unitPropagation formula
         variables = cnfVariables simplified
-
 
 dpllAssignmentToEnv :: (Eq v) => [Literal v] -> Env v
 dpllAssignmentToEnv assignment x = case find (\(Literal _ var) -> var == x) assignment of
@@ -140,14 +136,6 @@ dpllAssignmentToEnv assignment x = case find (\(Literal _ var) -> var == x) assi
     Nothing -> False -- doesn't matter
 
 
-{-
- -unitPropagation :: (Eq v) => CNF v -> ([Literal v], CNF v)
- -unitPropagation formula@(CNF clauses)
- -  | Just (Clause [literal]) <- find isUnitClause clauses =
- -    let (forced, simplified) = unitPropagation (literalAssign literal formula)
- -    in (literal:forced, simplified)
- -  | otherwise = ([], formula)
- -}
 unitPropagation :: (Ord v) => CNF v -> ([Literal v], CNF v)
 unitPropagation formula = runST $ do
   clauses <- newClauses
@@ -185,7 +173,7 @@ unitPropagation formula = runST $ do
                         forM_ (IS.toList satisfied) deleteClause
                         modifySTRef forced (lit:)
                         removeLiteral (negate lit)
-                      else do
+                      else
                         return False
                 if conflict
                    then return True
@@ -203,11 +191,11 @@ unitPropagation formula = runST $ do
   finalClauses <- getElems clauses
   finalForced <- readSTRef forced
   return (
-    map (processLiteral intToV) finalForced,
+    map (decodeLiteral intToV) (reverse finalForced),
     if conflict
        then CNF [Clause []]
        else
-        intsToCanonical (map IS.toList $ filter (not . IS.null) finalClauses) intToV
+        intsToCanonical intToV (map IS.toList $ filter (not . IS.null) finalClauses)
     )
   where
     (clauseList, intToV) = canonicalToInts formula
@@ -271,21 +259,21 @@ tseitin f = CNF (finalClauses ++ [Clause [topLiteral]])
   where (topLiteral, finalClauses) = evalState (tseitinHelper f) 0
 
 
-prove :: (Eq v, Ord v) => Formula v -> Maybe (Env v)
+prove :: (Ord v) => Formula v -> Maybe (Env v)
 prove claim  = case dpll (tseitin (Not claim)) of
                 Nothing -> Nothing
                 Just assignments -> Just $ dpllAssignmentToEnv assignments . Left
 
 
-canonicalToInts :: (Eq v, Ord v) => CNF v -> ([[Int]], Map.Map Int v)
+canonicalToInts :: (Ord v) => CNF v -> ([[Int]], Map.Map Int v)
 canonicalToInts (CNF clauses) = (result, Map.fromList $ map swap $ Map.toList vToInt)
   where
     (result, vToInt) = runState (mapM processClause clauses) Map.empty
     processClause :: (Ord v) => Clause v -> State (Map.Map v Int) [Int]
-    processClause (Clause literals) = mapM processLiteral literals
+    processClause (Clause literals) = mapM encodeLiteral literals
 
-    processLiteral :: (Ord v) => Literal v -> State (Map.Map v Int) Int
-    processLiteral (Literal polarity var) = do
+    encodeLiteral :: (Ord v) => Literal v -> State (Map.Map v Int) Int
+    encodeLiteral (Literal polarity var) = do
       numbers <- get
       n <- case Map.lookup var numbers of
         Nothing -> do
@@ -295,9 +283,10 @@ canonicalToInts (CNF clauses) = (result, Map.fromList $ map swap $ Map.toList vT
         Just val -> return val
       return $ if polarity then n else -n
 
-intsToCanonical :: (Ord v) => [[Int]] -> Map.Map Int v -> CNF v
-intsToCanonical clauses intToVar = CNF $ map processClause clauses
-  where processClause literals = Clause $ map (processLiteral intToVar) literals
+intsToCanonical :: (Ord v) => Map.Map Int v -> [[Int]] -> CNF v
+intsToCanonical intToVar clauses = CNF $ map processClause clauses
+  where processClause literals = Clause $ map (decodeLiteral intToVar) literals
 
-processLiteral intToVar n = let var = fromJust $ Map.lookup (abs n) intToVar
+decodeLiteral :: (Ord v) => Map.Map Int v -> Int -> Literal v
+decodeLiteral intToVar n = let var = fromJust $ Map.lookup (abs n) intToVar
                    in Literal (n > 0) var

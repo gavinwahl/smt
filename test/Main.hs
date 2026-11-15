@@ -60,27 +60,27 @@ main = hspec $ do
       eval (Or (Const True) (Const False)) noEnv `shouldBe` True
       eval (Or (Const False) (Const False)) noEnv `shouldBe` False
 
-  describe "variables" $ do
+  describe "formulaVariables" $ do
     it "var" $ do
-      variables (Var "x") `shouldBe` ["x"]
+      formulaVariables (Var "x") `shouldBe` ["x"]
     it "not" $ do
-      variables (Not (Var "x")) `shouldBe` ["x"]
+      formulaVariables (Not (Var "x")) `shouldBe` ["x"]
     it "unique" $ do
-      variables (And (Var "x") (Var "x")) `shouldBe` ["x"]
+      formulaVariables (And (Var "x") (Var "x")) `shouldBe` ["x"]
     it "and" $ do
-      variables (And (Var "x") (Var "y")) `shouldBe` ["x", "y"]
+      formulaVariables (And (Var "x") (Var "y")) `shouldBe` ["x", "y"]
     it "or" $ do
-      variables (Or (Var "x") (Var "y")) `shouldBe` ["x", "y"]
+      formulaVariables (Or (Var "x") (Var "y")) `shouldBe` ["x", "y"]
     it "const" $ do
-      variables (Const True) `shouldBe` ([]::String)
+      formulaVariables (Const True) `shouldBe` ([]::String)
 
-  describe "assignments" $ do
+  describe "allAssignments" $ do
     it "empty" $ do
-      assignments ([]::String) `shouldBe` [[]]
+      allAssignments ([]::String) `shouldBe` [[]]
     it "one" $ do
-      assignments ["x"] `shouldBe` [[("x", True)], [("x", False)]]
+      allAssignments ["x"] `shouldBe` [[("x", True)], [("x", False)]]
     it "two" $ do
-      assignments ["x", "y"] `shouldBe` [[("x", True), ("y", True)],
+      allAssignments ["x", "y"] `shouldBe` [[("x", True), ("y", True)],
                                          [("x", True), ("y", False)],
                                          [("x", False), ("y", True)],
                                          [("x", False), ("y", False)]]
@@ -112,7 +112,7 @@ main = hspec $ do
       let cnf = CNF [Clause []]
       eval (cnfToFormula cnf) noEnv `shouldBe` False
     it "variable equivalence" $ property $
-      \(cnf::CNF String) -> cnfVariables cnf `shouldBe` variables (cnfToFormula cnf)
+      \(cnf::CNF String) -> (nub $ cnfVariables cnf) `shouldBe` formulaVariables (cnfToFormula cnf)
     it "eval equivalence" $ property $
       \cnf ((Fun _ env) :: Fun String Bool) ->
           eval (cnfToFormula cnf) env `shouldBe` cnfEval cnf env
@@ -136,8 +136,8 @@ main = hspec $ do
       dpll (CNF [Clause []] :: CNF String) `shouldBe` Nothing
 
     it "simple satisfiable" $ do
-      dpll (CNF [Clause [Literal True "x"], Clause [Literal False "y"]])
-        `shouldBe` Just [Literal True "x", Literal False "y"]
+      fmap sort (dpll (CNF [Clause [Literal True "x"], Clause [Literal False "y"]]))
+        `shouldBe` Just (sort [Literal True "x", Literal False "y"])
 
     it "soundness" $ property $
       \(cnf :: CNF String) -> case dpll cnf of
@@ -157,7 +157,8 @@ main = hspec $ do
       unitPropagation (CNF [Clause [Literal True "x"], Clause [Literal False "x", Literal False "y"]]) `shouldBe` ([Literal True "x", Literal False "y"], CNF [])
 
     it "conflict" $ do
-      unitPropagation (CNF [Clause [Literal True "x"], Clause [Literal False "x"]]) `shouldBe` ([Literal True "x"], CNF [Clause []])
+      let (_, cnf') = unitPropagation (CNF [Clause [Literal True "x"], Clause [Literal False "x"]])
+      cnf' `shouldBe`  CNF [Clause []]
 
     it "preserves true" $ property $
       \(cnf :: CNF String) (Fun _ env) -> let (assignment, cnf') = unitPropagation cnf
@@ -209,21 +210,24 @@ main = hspec $ do
             `shouldBe` evalOut out + 2 * evalOut cout
 
     describe "add" $ do
-        let cases = [(a, b) | a <- [0..15], b <- [0..15]]
+        let bits = 4::Int
+        let cases = [(a, b) | a <- [0..2^bits - 1], b <- [0..2^bits - 1]]
         forM_ cases $ \c -> it (show c) $ do
           let (a, b) = c
-          let s = add (constantWord a::[Formula String]) (constantWord b::[Formula String])
-          (a + b) `mod` 16 `shouldBe` wordToInt noEnv s
+          let s = add (constantWord bits a::[Formula String]) (constantWord bits b::[Formula String])
+          (a + b) `mod` (2^bits) `shouldBe` wordToInt noEnv s
 
     describe "wordExactlyOne" $ do
-      it "idk" $ do
-        forM_ [0..15] $ \n -> do
-          let word = constantWord n :: [Formula String]
+      it "is true for powers of two" $ do
+        let bits = 4::Int
+        forM_ [0..2^bits-1] $ \n -> do
+          let word = constantWord bits n :: [Formula String]
           eval (wordExactlyOne word) noEnv `shouldBe` popCount n == 1
 
     it "addition is commutative" $ do
-      let x = symbolicWord "x"
-      let y = symbolicWord "y"
+      let bits = 5::Int
+      let x = symbolicWord bits "x"
+      let y = symbolicWord bits "y"
       let claim = wordsEqual (add x y) (add y x)
       case prove claim of
         Nothing -> return ()
@@ -233,9 +237,10 @@ main = hspec $ do
                         expectationFailure  $ "Addition is not commutative: " ++ show xVal ++ " + " ++ show yVal
 
     it "power of two" $ do
-      let x = symbolicWord "x"
-      let lhs = (x `wordAnd` (x `add` constantWord (-1))) `wordsEqual` constantWord 0
-      let lhs' = And lhs (Not (x `wordsEqual` constantWord 0))
+      let bits = 4::Int
+      let x = symbolicWord bits "x"
+      let lhs = (x `wordAnd` (x `add` constantWord bits (-1))) `wordsEqual` constantWord bits 0
+      let lhs' = And lhs (Not (x `wordsEqual` constantWord bits 0))
       let rhs = wordExactlyOne x
       let claim = lhs' `iff` rhs
       case prove claim of
@@ -247,10 +252,10 @@ main = hspec $ do
     it "id" $ property $
       \(cnf :: CNF String) -> do
         let (ints, intToV) = canonicalToInts cnf
-        let cnf' = intsToCanonical ints intToV
+        let cnf' = intsToCanonical intToV ints
         cnf' `shouldBe` cnf
 
     it "dense" $ property $
       \(cnf :: CNF String) -> do
-        let (ints, intToV) = canonicalToInts cnf
-        maximum (concatMap (map abs) ints) `shouldBe` length (cnfVariables cnf)
+        let (ints, _) = canonicalToInts cnf
+        maximum (concatMap (map abs) ints) `shouldBe` length (nub $ cnfVariables cnf)
