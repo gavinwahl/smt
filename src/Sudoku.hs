@@ -12,10 +12,8 @@ type Grid = [[Int]]
 data Placement = Placement Int Int Int
   deriving (Eq, Ord)
 
-{-
- -instance ShowVariable Placement where
- -  showVariable (Placement r c d) = "r" ++ show r ++ "c" ++ show c ++ "=" ++ show d
- -}
+instance ShowVariable Placement where
+  showVariable (Placement r c d) = "r" ++ show r ++ "c" ++ show c ++ "=" ++ show d
 
 digits :: [Int]
 digits = [1 .. 9]

@@ -1,6 +1,7 @@
 module Bits where
 
 import Data.Bits (testBit)
+import Data.List (inits, tails)
 
 import Smt
 
@@ -8,16 +9,10 @@ constantWord :: Int -> Int -> [Formula v]
 constantWord bits x = [Const (testBit x i) | i <- [0..bits - 1]]
 
 symbolicWord :: Int -> String -> [Formula String]
-symbolicWord bits base = [Var (base ++ show i) | i <- [0..bits - 1]]
-
-iff :: Formula v -> Formula v -> Formula v
-iff a b = Or (And a b) (And (Not a) (Not b))
+symbolicWord bits base = [Var (base ++ "." ++ show i) | i <- [0..bits - 1]]
 
 xor :: Formula v -> Formula v -> Formula v
-xor a b = Not (iff a b)
-
-implies :: Formula v -> Formula v -> Formula v
-implies a b = Or b (Not a)
+xor = Xor
 
 fullAdder :: Formula v -> Formula v -> Formula v -> (Formula v, Formula v)
 fullAdder a b cin = (out, cout)
@@ -38,7 +33,7 @@ wordToInt env word = sum $ zipWith (\bit i -> bit * 2 ^ i) (map (\x -> fromEnum 
 wordsEqual :: [Formula v] -> [Formula v] -> Formula v
 wordsEqual x y = if length x /= length y
                     then error "wordsEqual: words must be of equal length"
-                    else foldr And (Const True) $ zipWith iff x y
+                    else allTrue $ zipWith iff x y
 
 wordAnd :: [Formula v] -> [Formula v] -> [Formula v]
 wordAnd x y = if length x /= length y
@@ -46,8 +41,7 @@ wordAnd x y = if length x /= length y
                  else zipWith And x y
 
 wordExactlyOne :: [Formula v] -> Formula v
-wordExactlyOne xs = foldr Or (Const False)
+wordExactlyOne xs = anyTrue
   [
-    foldr And (xs !! i) [Not (xs !! j) | j <- [0..length xs - 1], j /= i]
-      | i <- [0..length xs - 1]
+    allTrue (x : map Not (before ++ after)) | (before, x : after) <- zip (inits xs) (tails xs)
   ]

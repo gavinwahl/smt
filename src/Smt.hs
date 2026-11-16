@@ -14,6 +14,7 @@ data Formula v = Var v
              | Not (Formula v)
              | And (Formula v) (Formula v)
              | Or (Formula v) (Formula v)
+             | Xor (Formula v) (Formula v)  -- not necessary, but much more efficient tseitin encoding
              | Const Bool
              deriving (Eq)
 
@@ -32,12 +33,14 @@ instance ShowVariable v => ShowVariable (Either v Int) where
 
 -- | `!` binds tighter than `&&`, which binds tighter than `||`.
 -- Nested `&&`s and `||`s print without parentheses because both are associative.
+-- `^` is always parenthesized, because its precedence is confusing
 instance ShowVariable v => Show (Formula v) where
   showsPrec _ (Var x) = showString (showVariable x)
   showsPrec _ (Const b) = showString (if b then "true" else "false")
-  showsPrec _ (Not f) = showChar '!' . showsPrec 3 f
-  showsPrec d (And a b) = showParen (d > 2) $ showsPrec 2 a . showString " && " . showsPrec 2 b
   showsPrec d (Or a b) = showParen (d > 1) $ showsPrec 1 a . showString " || " . showsPrec 1 b
+  showsPrec d (Xor a b) = showParen (d > 0) $ showsPrec 3 a . showString " ^ " . showsPrec 3 b
+  showsPrec d (And a b) = showParen (d > 2) $ showsPrec 2 a . showString " && " . showsPrec 2 b
+  showsPrec _ (Not f) = showChar '!' . showsPrec 3 f
 
 type Env v = v -> Bool
 
@@ -46,6 +49,7 @@ eval (Var x) env = env x
 eval (Not f) env = not (eval f env)
 eval (And f1 f2) env = eval f1 env && eval f2 env
 eval (Or f1 f2) env = eval f1 env || eval f2 env
+eval (Xor f1 f2) env = eval f1 env /= eval f2 env
 eval (Const b) _ = b
 
 formulaVariables :: (Eq v) => Formula v -> [v]
@@ -53,6 +57,7 @@ formulaVariables (Var x) = [x]
 formulaVariables (Not f) = formulaVariables f
 formulaVariables (And f1 f2) = nub $ formulaVariables f1 ++ formulaVariables f2
 formulaVariables (Or f1 f2) = nub $ formulaVariables f1 ++ formulaVariables f2
+formulaVariables (Xor f1 f2) = nub $ formulaVariables f1 ++ formulaVariables f2
 formulaVariables (Const _) = []
 
 allAssignments :: [v] -> [[(v, Bool)]]
@@ -93,10 +98,8 @@ instance ShowVariable v => Show (CNF v) where
   show (CNF clauses) = intercalate " && " [showsPrec 2 clause "" | clause <- clauses]
 
 cnfToFormula :: CNF v -> Formula v
-cnfToFormula (CNF []) = Const True
-cnfToFormula (CNF clauses) = foldr1 And (map clauseToFormula clauses)
-    where clauseToFormula (Clause []) = Const False
-          clauseToFormula (Clause literals) = foldr1 Or (map literalToFormula literals)
+cnfToFormula (CNF clauses) = allTrue $ map clauseToFormula clauses
+    where clauseToFormula (Clause literals) = anyTrue $ map literalToFormula literals
           literalToFormula (Literal True x) = Var x
           literalToFormula (Literal False x) = Not (Var x)
 
@@ -175,16 +178,27 @@ tseitinHelper (Or f1 f2) = do
     Clause [negateLiteral a, t],
     Clause [negateLiteral b, t]
     ] ++ aClauses ++ bClauses)
+tseitinHelper (Xor f1 f2) = do
+  (a, aClauses) <- tseitinHelper f1
+  (b, bClauses) <- tseitinHelper f2
+  newLit <- freshVar
+  let t = Literal True newLit
+  return (t, [
+    Clause [negateLiteral a, negateLiteral b, negateLiteral t],
+    Clause [a, b, negateLiteral t],
+    Clause [a, negateLiteral b, t],
+    Clause [negateLiteral a, b, t]
+    ] ++ aClauses ++ bClauses)
 
 tseitin :: Formula v -> CNF (Either v Int)
 tseitin f = CNF (finalClauses ++ [Clause [topLiteral]])
   where (topLiteral, finalClauses) = evalState (tseitinHelper f) 0
 
 
-prove :: (Ord v) => Formula v -> Maybe (Env v)
-prove claim  = toEnv <$> dpll (tseitin (Not claim))
-  where toEnv assignments = dpllAssignmentToEnv assignments . Left
-
+prove :: (Ord v) => Formula v -> Maybe [Literal v]
+prove claim = removeTseitinVars <$> dpll (tseitin (Not claim))
+  where
+    removeTseitinVars x = [Literal polarity v | Literal polarity (Left v) <- x]
 
 encodeDimacs :: (Ord v) => CNF v -> ([[Int]], Map.Map Int v)
 encodeDimacs formula@(CNF clauses) = (map encodeClause clauses, Map.fromList $ map swap $ Map.toList vToInt)
@@ -201,3 +215,17 @@ decodeDimacs intToVar clauses = CNF $ map decodeClause clauses
 decodeDimacsLiteral :: Map.Map Int v -> Int -> Literal v
 decodeDimacsLiteral intToVar n = let var = intToVar Map.! abs n
                                  in Literal (n > 0) var
+
+implies :: Formula v -> Formula v -> Formula v
+implies a b = Or b (Not a)
+
+iff :: Formula v -> Formula v -> Formula v
+iff a b = Not (Xor a b)
+
+allTrue :: [Formula v] -> Formula v
+allTrue [] = Const True
+allTrue xs = foldr1 And xs
+
+anyTrue :: [Formula v] -> Formula v
+anyTrue [] = Const False
+anyTrue xs = foldr1 Or xs
