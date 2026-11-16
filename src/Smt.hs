@@ -1,15 +1,13 @@
 module Smt where
 import Data.List (nub, find, intercalate)
-import Control.Monad (replicateM, forM, forM_, when)
 import Data.Maybe
-import Control.Applicative ((<|>))
 import Control.Monad.State
 import qualified Data.Map as Map
 import Data.Tuple (swap)
-import Data.STRef
-import qualified Data.IntSet as IS
-import Data.Array.ST
-import Control.Monad.ST
+import qualified Data.Set as Set
+import Control.Monad (replicateM)
+
+import qualified Dimacs
 
 
 data Formula v = Var v
@@ -119,101 +117,25 @@ literalAssign literal@(Literal polarity var) (CNF clauses) =
     satisfied (Clause literals) = literal `elem` literals
     removeNegation (Clause literals) = Clause $ filter (/= Literal (not polarity) var) literals
 
-
 dpll :: (Ord v) => CNF v -> Maybe [Literal v]
-dpll formula
-  | any isEmpty clauses = Nothing
-  | otherwise = if null variables then Just forced else let var = minimum variables in
-               branch (Literal True var) <|> branch (Literal False var)
-  where branch literal = fmap ((literal:forced)++) (dpll (literalAssign literal simplified))
-        isEmpty (Clause literals) = null literals
-        (forced, simplified@(CNF clauses)) = unitPropagation formula
-        variables = cnfVariables simplified
+dpll formula = map (decodeDimacsLiteral intToV) <$> Dimacs.dpll nVars ints
+  where
+    (ints, intToV) = encodeDimacs formula
+    nVars = Map.size intToV
 
 dpllAssignmentToEnv :: (Eq v) => [Literal v] -> Env v
 dpllAssignmentToEnv assignment x = case find (\(Literal _ var) -> var == x) assignment of
     Just (Literal polarity _) -> polarity
-    Nothing -> False -- doesn't matter
+    Nothing -> False -- doesn't matter, the variable is unassigned
 
 
 unitPropagation :: (Ord v) => CNF v -> ([Literal v], CNF v)
-unitPropagation formula = runST $ do
-  clauses <- newClauses
-  incidence <- newIncidence
-  singletons <- newSingletons
-  forced <- newSTRef []
-
-  let
-    deleteClause i = do
-        clause <- readArray clauses i
-        writeArray clauses i IS.empty
-        forM_ (IS.toList clause) $ \lit -> do
-          modifyArray incidence lit (IS.delete i)
-
-    removeLiteral lit = do
-        clauseIndices <- readArray incidence lit
-        results <- forM (IS.toList clauseIndices) $ \i -> do
-          modifyArray clauses i (IS.delete lit)
-          newClause <- readArray clauses i
-          when (IS.size newClause == 1) $ modifySTRef singletons (i:)
-          return $ IS.size newClause == 0
-        return $ or results
-
-    loop = do
-        pending <- readSTRef singletons
-        case pending of
-            [] -> return False
-            (i:is) -> do
-                writeSTRef singletons is
-                clause <- readArray clauses i
-                conflict <-
-                      if IS.size clause == 1 then do
-                        let lit = IS.findMin clause
-                        satisfied <- readArray incidence lit
-                        forM_ (IS.toList satisfied) deleteClause
-                        modifySTRef forced (lit:)
-                        removeLiteral (negate lit)
-                      else
-                        return False
-                if conflict
-                   then return True
-                   else loop
-
-  conflicts <- forM (zip [0..] clauseList) $ \(i, clause) -> do
-    let clauseSet = IS.fromList clause
-    when (IS.size clauseSet == 1) $ modifySTRef singletons (i:)
-    forM_ clause $ \lit -> do
-      modifyArray incidence lit (IS.insert i)
-    return $ IS.size clauseSet == 0
-
-  conflict <- if or conflicts then return True else loop
-
-  finalClauses <- getElems clauses
-  finalForced <- readSTRef forced
-  return (
-    map (decodeLiteral intToV) (reverse finalForced),
-    if conflict
-       then CNF [Clause []]
-       else
-        intsToCanonical intToV (map IS.toList $ filter (not . IS.null) finalClauses)
-    )
+unitPropagation formula = case Dimacs.unitPropagation nVars ints of
+    Nothing -> ([], CNF [Clause []])
+    Just (forced, simplified, _) -> (map (decodeDimacsLiteral intToV) forced, decodeDimacs intToV simplified)
   where
-    (clauseList, intToV) = canonicalToInts formula
-    newClauses :: ST s (STArray s Int IS.IntSet)
-    newClauses = newListArray (0, length clauseList - 1) (map IS.fromList clauseList)
-    newIncidence :: ST s (STArray s Int IS.IntSet)
-    newIncidence = newArray (-Map.size intToV, Map.size intToV) IS.empty
-    newSingletons :: ST s (STRef s [Int])
-    newSingletons = newSTRef []
-
-
-
-hasUnitClause :: CNF v -> Bool
-hasUnitClause (CNF clauses) = any isUnitClause clauses
-
-isUnitClause :: Clause v -> Bool
-isUnitClause (Clause [_]) = True
-isUnitClause _ = False
+    (ints, intToV) = encodeDimacs formula
+    nVars = Map.size intToV
 
 
 freshVar :: State Int (Either v Int)
@@ -260,33 +182,22 @@ tseitin f = CNF (finalClauses ++ [Clause [topLiteral]])
 
 
 prove :: (Ord v) => Formula v -> Maybe (Env v)
-prove claim  = case dpll (tseitin (Not claim)) of
-                Nothing -> Nothing
-                Just assignments -> Just $ dpllAssignmentToEnv assignments . Left
+prove claim  = toEnv <$> dpll (tseitin (Not claim))
+  where toEnv assignments = dpllAssignmentToEnv assignments . Left
 
 
-canonicalToInts :: (Ord v) => CNF v -> ([[Int]], Map.Map Int v)
-canonicalToInts (CNF clauses) = (result, Map.fromList $ map swap $ Map.toList vToInt)
+encodeDimacs :: (Ord v) => CNF v -> ([[Int]], Map.Map Int v)
+encodeDimacs formula@(CNF clauses) = (map encodeClause clauses, Map.fromList $ map swap $ Map.toList vToInt)
   where
-    (result, vToInt) = runState (mapM processClause clauses) Map.empty
-    processClause :: (Ord v) => Clause v -> State (Map.Map v Int) [Int]
-    processClause (Clause literals) = mapM encodeLiteral literals
+    variables = Set.fromList $ cnfVariables formula
+    vToInt = Map.fromList $ zip (Set.toAscList variables) [1..]
+    encodeClause (Clause literals) = map encodeLiteral literals
+    encodeLiteral (Literal polarity var) = let n = vToInt Map.! var in if polarity then n else -n
 
-    encodeLiteral :: (Ord v) => Literal v -> State (Map.Map v Int) Int
-    encodeLiteral (Literal polarity var) = do
-      numbers <- get
-      n <- case Map.lookup var numbers of
-        Nothing -> do
-          let n = Map.size numbers + 1
-          put $ Map.insert var n numbers
-          return n
-        Just val -> return val
-      return $ if polarity then n else -n
+decodeDimacs :: Map.Map Int v -> [[Int]] -> CNF v
+decodeDimacs intToVar clauses = CNF $ map decodeClause clauses
+  where decodeClause literals = Clause $ map (decodeDimacsLiteral intToVar) literals
 
-intsToCanonical :: (Ord v) => Map.Map Int v -> [[Int]] -> CNF v
-intsToCanonical intToVar clauses = CNF $ map processClause clauses
-  where processClause literals = Clause $ map (decodeLiteral intToVar) literals
-
-decodeLiteral :: (Ord v) => Map.Map Int v -> Int -> Literal v
-decodeLiteral intToVar n = let var = fromJust $ Map.lookup (abs n) intToVar
-                   in Literal (n > 0) var
+decodeDimacsLiteral :: Map.Map Int v -> Int -> Literal v
+decodeDimacsLiteral intToVar n = let var = intToVar Map.! abs n
+                                 in Literal (n > 0) var

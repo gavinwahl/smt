@@ -2,7 +2,6 @@
 
 module Main (main) where
 
-import Smt
 import Test.Hspec
 import Test.QuickCheck
 import Data.Maybe
@@ -10,6 +9,8 @@ import Control.Monad
 import Data.List
 import Data.Bits (popCount)
 import Bits
+
+import Smt
 
 
 variablePool :: Gen String
@@ -40,6 +41,13 @@ instance Arbitrary (CNF String) where
 
 noEnv :: a -> Bool
 noEnv = error "no env in this test"
+
+hasUnitClause :: CNF v -> Bool
+hasUnitClause (CNF clauses) = any isUnitClause clauses
+
+isUnitClause :: Clause v -> Bool
+isUnitClause (Clause [_]) = True
+isUnitClause _ = False
 
 main :: IO ()
 main = hspec $ do
@@ -248,14 +256,14 @@ main = hspec $ do
         Just env -> let xVal = wordToInt env x
                       in expectationFailure  $ "counterexample: " ++ show xVal
 
-  describe "canonical vs ints" $ do
-    it "id" $ property $
+  describe "Dimacs" $ do
+    it "encode and decode are inverses" $ property $
       \(cnf :: CNF String) -> do
-        let (ints, intToV) = canonicalToInts cnf
-        let cnf' = intsToCanonical intToV ints
+        let (ints, intToV) = encodeDimacs cnf
+        let cnf' = decodeDimacs intToV ints
         cnf' `shouldBe` cnf
 
-    it "dense" $ property $
+    it "numbers variables densely" $ property $
       \(cnf :: CNF String) -> do
-        let (ints, _) = canonicalToInts cnf
+        let (ints, _) = encodeDimacs cnf
         maximum (concatMap (map abs) ints) `shouldBe` length (nub $ cnfVariables cnf)

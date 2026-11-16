@@ -33,7 +33,7 @@ add a b = addc a b (Const False)
         addc _ _ _ = error "add: words must be of equal length"
 
 wordToInt :: Env v -> [Formula v] -> Int
-wordToInt env word = sum $ zipWith (\bit i -> bit * 2 ^ i) (map (\x -> fromEnum $ eval x env) word) [0..]
+wordToInt env word = sum $ zipWith (\bit i -> bit * 2 ^ i) (map (\x -> fromEnum $ eval x env) word) [(0::Int)..]
 
 wordsEqual :: [Formula v] -> [Formula v] -> Formula v
 wordsEqual x y = if length x /= length y
@@ -41,7 +41,9 @@ wordsEqual x y = if length x /= length y
                     else foldr And (Const True) $ zipWith iff x y
 
 wordAnd :: [Formula v] -> [Formula v] -> [Formula v]
-wordAnd = zipWith And
+wordAnd x y = if length x /= length y
+                 then error "wordAnd: words must be of equal length"
+                 else zipWith And x y
 
 wordExactlyOne :: [Formula v] -> Formula v
 wordExactlyOne xs = foldr Or (Const False)
