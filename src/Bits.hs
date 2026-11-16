@@ -17,7 +17,7 @@ xor = Xor
 fullAdder :: Formula v -> Formula v -> Formula v -> (Formula v, Formula v)
 fullAdder a b cin = (out, cout)
   where out = a `xor` b `xor` cin
-        cout = Or (And a b) (And cin (a `xor` b))
+        cout = Maj a b cin
 
 
 add :: [Formula v] -> [Formula v] -> [Formula v]

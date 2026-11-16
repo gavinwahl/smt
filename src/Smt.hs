@@ -14,8 +14,10 @@ data Formula v = Var v
              | Not (Formula v)
              | And (Formula v) (Formula v)
              | Or (Formula v) (Formula v)
-             | Xor (Formula v) (Formula v)  -- not necessary, but much more efficient tseitin encoding
              | Const Bool
+             -- not necessary, but much more efficient tseitin encoding
+             | Xor (Formula v) (Formula v)
+             | Maj (Formula v) (Formula v) (Formula v)
              deriving (Eq)
 
 -- | The name a variable is printed with.
@@ -40,6 +42,7 @@ instance ShowVariable v => Show (Formula v) where
   showsPrec d (Or a b) = showParen (d > 1) $ showsPrec 1 a . showString " || " . showsPrec 1 b
   showsPrec d (Xor a b) = showParen (d > 0) $ showsPrec 3 a . showString " ^ " . showsPrec 3 b
   showsPrec d (And a b) = showParen (d > 2) $ showsPrec 2 a . showString " && " . showsPrec 2 b
+  showsPrec _ (Maj a b c) = showString $ "Maj(" ++ show a ++ ", " ++ show b ++ ", " ++ show c ++ ")"
   showsPrec _ (Not f) = showChar '!' . showsPrec 3 f
 
 type Env v = v -> Bool
@@ -50,6 +53,7 @@ eval (Not f) env = not (eval f env)
 eval (And f1 f2) env = eval f1 env && eval f2 env
 eval (Or f1 f2) env = eval f1 env || eval f2 env
 eval (Xor f1 f2) env = eval f1 env /= eval f2 env
+eval (Maj a b c) env = length (filter id [eval a env, eval b env, eval c env]) >= 2
 eval (Const b) _ = b
 
 formulaVariables :: (Eq v) => Formula v -> [v]
@@ -58,6 +62,7 @@ formulaVariables (Not f) = formulaVariables f
 formulaVariables (And f1 f2) = nub $ formulaVariables f1 ++ formulaVariables f2
 formulaVariables (Or f1 f2) = nub $ formulaVariables f1 ++ formulaVariables f2
 formulaVariables (Xor f1 f2) = nub $ formulaVariables f1 ++ formulaVariables f2
+formulaVariables (Maj f1 f2 f3) = nub $ formulaVariables f1 ++ formulaVariables f2 ++ formulaVariables f3
 formulaVariables (Const _) = []
 
 allAssignments :: [v] -> [[(v, Bool)]]
@@ -189,6 +194,20 @@ tseitinHelper (Xor f1 f2) = do
     Clause [a, negateLiteral b, t],
     Clause [negateLiteral a, b, t]
     ] ++ aClauses ++ bClauses)
+tseitinHelper (Maj f1 f2 f3) = do
+  (a, aClauses) <- tseitinHelper f1
+  (b, bClauses) <- tseitinHelper f2
+  (c, cClauses) <- tseitinHelper f3
+  newLit <- freshVar
+  let t = Literal True newLit
+  return (t, [
+    Clause [negateLiteral t, a, b],
+    Clause [negateLiteral t, a, c],
+    Clause [negateLiteral t, b, c],
+    Clause [negateLiteral a, negateLiteral b, t],
+    Clause [negateLiteral a, negateLiteral c, t],
+    Clause [negateLiteral b, negateLiteral c, t]
+    ] ++ aClauses ++ bClauses ++ cClauses)
 
 tseitin :: Formula v -> CNF (Either v Int)
 tseitin f = CNF (finalClauses ++ [Clause [topLiteral]])

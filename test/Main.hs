@@ -25,7 +25,8 @@ instance Arbitrary (Formula String) where
                                  Not <$> genFormula (n `div` 2),
                                  And <$> genFormula (n `div` 2) <*> genFormula (n `div` 2),
                                  Or <$> genFormula (n `div` 2) <*> genFormula (n `div` 2),
-                                 Xor <$> genFormula (n `div` 2) <*> genFormula (n `div` 2)
+                                 Xor <$> genFormula (n `div` 2) <*> genFormula (n `div` 2),
+                                 Maj <$> genFormula (n `div` 3) <*> genFormula (n `div` 3) <*> genFormula (n `div` 3)
                                ]
 
 instance Arbitrary (Literal String) where
