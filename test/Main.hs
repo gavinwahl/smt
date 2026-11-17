@@ -1,4 +1,4 @@
-{-# OPTIONS_GHC -fno-warn-orphans #-}
+{-# OPTIONS_GHC -fno-warn-orphans -Wno-name-shadowing #-}
 
 module Main (main) where
 
@@ -7,11 +7,13 @@ import Test.QuickCheck hiding (subterms)
 import Data.Maybe
 import Control.Monad
 import Data.List
-import Data.Bits (popCount)
+import Data.Bits (popCount, testBit)
 import Bits
 
 import Smt
 import Euf
+import qualified Circuit as C
+import Circuit ((.+), (.==))
 
 
 variablePool :: Gen String
@@ -132,7 +134,7 @@ main = hspec $ do
       let cnf = CNF [Clause []]
       eval (cnfToFormula cnf) noEnv `shouldBe` False
     it "variable equivalence" $ property $
-      \(cnf::CNF String) -> (nub $ cnfVariables cnf) `shouldBe` formulaVariables (cnfToFormula cnf)
+      \(cnf::CNF String) -> nub (cnfVariables cnf) `shouldBe` formulaVariables (cnfToFormula cnf)
     it "eval equivalence" $ property $
       \cnf ((Fun _ env) :: Fun String Bool) ->
           eval (cnfToFormula cnf) env `shouldBe` cnfEval cnf env
@@ -257,29 +259,25 @@ main = hspec $ do
       eval (xor (Const True) (Const False)) noEnv `shouldBe` True
       eval (xor (Const False) (Const False)) noEnv `shouldBe` False
 
-    describe "fullAdder" $ do
+    it "fullAdder" $ do
       let cases = [(a, b, cin) | a <- [False, True], b <- [False, True], cin <- [False, True]]
-      forM_ cases $ \c -> it (show c) $ do
-        let (a, b, cin) = c
-        let (out, cout) = fullAdder (Const a) (Const b) (Const cin::Formula String)
-        let evalOut f = fromEnum $ eval f (noEnv :: Env String)
-        fromEnum a + fromEnum b + fromEnum cin
-            `shouldBe` evalOut out + 2 * evalOut cout
+      forM_ cases $ \c -> do
+          let (a, b, cin) = c
+              (out, cout) = fullAdder (Const a) (Const b) (Const cin::Formula String)
+              evalOut f = fromEnum $ eval f (noEnv :: Env String)
+          (c, fromEnum a + fromEnum b + fromEnum cin) `shouldBe` (c, evalOut out + 2 * evalOut cout)
 
-    describe "add" $ do
-        let bits = 4::Int
-        let cases = [(a, b) | a <- [0..2^bits - 1], b <- [0..2^bits - 1]]
-        forM_ cases $ \c -> it (show c) $ do
-          let (a, b) = c
-          let s = add (constantWord bits a::[Formula String]) (constantWord bits b::[Formula String])
-          (a + b) `mod` (2^bits) `shouldBe` wordToInt noEnv s
+    let bits = 4::Int
+    it "add" $ property $ forAll ((,) <$> choose (0, 2^bits - 1) <*> choose (0, 2^bits - 1)) $
+      \(a, b) ->
+        let s = add (constantWord bits a::[Formula String]) (constantWord bits b::[Formula String])
+         in (a + b) `mod` (2^bits) `shouldBe` wordToInt noEnv s
 
-    describe "wordExactlyOne" $ do
-      it "is true for powers of two" $ do
-        let bits = 4::Int
-        forM_ [0..2^bits-1] $ \n -> do
-          let word = constantWord bits n :: [Formula String]
-          eval (wordExactlyOne word) noEnv `shouldBe` popCount n == 1
+    it "wordExactlyOne is true for powers of two" $ do
+      let bits = 4::Int
+      forM_ [0..2^bits-1] $ \n -> do
+        let word = constantWord bits n :: [Formula String]
+        eval (wordExactlyOne word) noEnv `shouldBe` popCount n == 1
 
     it "addition is commutative" $ do
       let bits = 5::Int
@@ -372,7 +370,7 @@ main = hspec $ do
       it "false" $ do
         let a = Constant "a"
             b = Constant "b"
-            claim = equal (Apply "f" [a]) (Apply "f" [b]) `implies` (equal a b)
+            claim = equal (Apply "f" [a]) (Apply "f" [b]) `implies` equal a b
         case proveEuf claim of
           Nothing -> expectationFailure "Proved a false claim"
           Just classes -> eval claim (classesToEnv classes) `shouldBe` False
@@ -384,6 +382,61 @@ main = hspec $ do
             d = Constant "d"
             claim = (equal a b `And` equal b c `And` equal c d) `implies` equal a d
         proveEuf claim `shouldBe` Nothing
+
+    describe "builder" $ do
+      let cases =
+            [ (Var "x", True)
+            , (Not (Var "x"), False)
+            , (And (Var "x") (Var "y"), False)
+            , (Or (Var "x") (Var "y"), True)
+            ]
+          env = assignmentToEnv [ ("x", True) , ("y", False) ]
+      forM_ cases $ \(f, expected) ->
+        it (show f ++ " evaluates to " ++ show expected) $ do
+          C.evalBit (C.fromFormula f) env `shouldBe` expected
+
+      it "agrees with eval" $ property $
+        \(f :: Formula String) (Fun _ env) -> do
+          let lit = C.fromFormula f
+          C.evalBit lit env `shouldBe` eval f env
+
+      it "agrees with solve" $ property $
+        \(f :: Formula String) ->
+          case C.solveCircuit (C.fromFormula f) of
+            Nothing -> solve f `shouldBe` Nothing
+            Just solution -> do
+              solve f `shouldNotBe` Nothing
+              let permissiveEnv var = fromMaybe False (lookup var solution)
+              eval f permissiveEnv `shouldBe` True
+
+      it "addition is commutative" $ do
+        let bits = 8::Int
+            x = C.symbolicWord bits "x"
+            y = C.symbolicWord bits "y"
+            claim = C.not <$> (x .+ y .== y .+ x)
+        C.circuitClauses claim `shouldBe` [[1], [-1]] -- everything gets folded
+
+      it "addition is associative" $ do
+        let bits = 4::Int
+            x = C.symbolicWord bits "x"
+            y = C.symbolicWord bits "y"
+            z = C.symbolicWord bits "z"
+            claim = C.not <$> ((x .+ y) .+ z .== x .+ (y .+ z))
+        case C.solveCircuit claim of
+          Nothing -> return ()
+          Just env -> expectationFailure  $ "Addition is not associative: " ++ show env
+
+      let bits = 16::Int
+          x = C.symbolicWord bits "x"
+          y = C.symbolicWord bits "y"
+          action = x .+ y
+      it "adds" $ forAll ((,) <$> choose (0, 2^bits - 1) <*> choose (0, 2^bits - 1)) $
+          \(a, b) ->
+            let env = assignmentToEnv $
+                        [("x." ++ show i, testBit a i) | i <- [0..bits - 1]] ++
+                        [("y." ++ show i, testBit b i) | i <- [0..bits - 1]]
+             in
+                    C.evalWord action env `shouldBe` (a + b) `mod` (2^bits)
 
 classesToEnv :: [[Term]] -> Env Atom
 classesToEnv classes (Equal a b) = any (\cls -> a `elem` cls && b `elem` cls) classes
