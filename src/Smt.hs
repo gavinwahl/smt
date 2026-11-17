@@ -80,7 +80,7 @@ assignmentToEnv :: (Eq v) => [(v, Bool)] -> Env v
 assignmentToEnv assignment x = fromJust $ lookup x assignment
 
 data Literal v = Literal Bool v
-    deriving (Eq, Ord)
+    deriving (Eq, Ord, Functor)
 
 newtype Clause v = Clause [Literal v]
     deriving (Eq)
@@ -210,8 +210,29 @@ tseitinHelper (Maj f1 f2 f3) = do
     ] ++ aClauses ++ bClauses ++ cClauses)
 
 tseitin :: Formula v -> CNF (Either v Int)
-tseitin f = CNF (finalClauses ++ [Clause [topLiteral]])
-  where (topLiteral, finalClauses) = evalState (tseitinHelper f) 0
+tseitin f = CNF $ concat $ evalState (mapM encodeConjunct (conjuncts f)) 0
+
+convertClause :: Formula v -> Maybe [Literal v]
+convertClause (Or f1 f2) = (++) <$> convertClause f1 <*> convertClause f2
+convertClause (Var v) = Just [Literal True v]
+convertClause (Not (Var v)) = Just [Literal False v]
+convertClause (Not (And f1 f2)) = (++) <$> convertClause (Not f1) <*> convertClause (Not f2)
+convertClause (Not (Not f)) = convertClause f
+convertClause _ = Nothing
+
+conjuncts :: Formula v -> [Formula v]
+conjuncts (And f1 f2) = conjuncts f1 ++ conjuncts f2
+conjuncts (Not (Or f1 f2)) = conjuncts (Not f1) ++ conjuncts (Not f2)
+conjuncts (Not (Not f)) = conjuncts f
+conjuncts f = [f]
+
+encodeConjunct :: Formula v -> State Int [Clause (Either v Int)]
+encodeConjunct f =
+  case convertClause f of
+    Just clause -> return [Clause $ map (fmap Left) clause]
+    Nothing -> do
+      (topLiteral, clauses) <- tseitinHelper f
+      return $ clauses ++ [Clause [topLiteral]]
 
 
 prove :: (Ord v) => Formula v -> Maybe [Literal v]

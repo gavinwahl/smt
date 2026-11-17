@@ -29,6 +29,14 @@ instance Arbitrary (Formula String) where
                                  Maj <$> genFormula (n `div` 3) <*> genFormula (n `div` 3) <*> genFormula (n `div` 3)
                                ]
 
+genClausey :: Int -> Gen (Formula String)
+genClausey 0 = Var <$> variablePool
+genClausey n = frequency [(2, Var <$> variablePool),
+                          (3, Not <$> genClausey (n `div` 2)),
+                          (3, Or <$> genClausey (n `div` 2) <*> genClausey (n `div` 2)),
+                          (2, And <$> genClausey (n `div` 2) <*> genClausey (n `div` 2))]
+
+
 instance Arbitrary (Literal String) where
   arbitrary = Literal <$> arbitrary <*> variablePool
 
@@ -200,6 +208,42 @@ main = hspec $ do
             Nothing -> True
             Just assignment -> let env = dpllAssignmentToEnv assignment . Left
                                in eval f env
+
+    it "convertClause fast path unit" $ do
+      let (a, b, c) = (Var "a", Var "b", Var "c")
+      tseitin (And a (Not a)) `shouldBe` CNF [Clause [Literal True (Left "a")], Clause [Literal False (Left "a")]]
+      tseitin (Or a (Not b)) `shouldBe` CNF [Clause [Literal True (Left "a"), Literal False (Left "b")]]
+      tseitin (Not (And a b)) `shouldBe` CNF [Clause [Literal False (Left "a"), Literal False (Left "b")]]
+      tseitin (Not (And a (Not (Or b c)))) `shouldBe` CNF [Clause [Literal False (Left "a"), Literal True (Left "b"), Literal True (Left "c")]]
+      tseitin (Not (Not a)) `shouldBe` CNF [Clause [Literal True (Left "a")]]
+      convertClause (Not (And a (Or b c))) `shouldBe` Nothing
+
+    it "convertClause fast path equivalence" $ property $ checkCoverage $ forAll (sized genClausey) $
+      \(f :: Formula String) (Fun _ env) ->
+        case convertClause f of
+          Nothing -> discard
+          Just clause ->
+            label (show (length clause) ++ " literals") $
+            cover 5 (length clause >= 3) "3+ literals" $
+            cnfEval (CNF [Clause clause]) env `shouldBe` eval f env
+
+    it "conjuncts unit" $ do
+      let (p, c) = (Var "p", Var "c")
+      conjuncts (Not (implies p c)) `shouldBe` [Not c, p]
+
+    it "conjuncts equivalence" $ property $ checkCoverage $
+      \(f :: Formula String) (Fun _ env) ->
+        let theConjuncts = conjuncts f
+        in
+          label (show (length theConjuncts) ++ " conjuncts") $
+          cover 3 (length theConjuncts >= 3) "3+ conjuncts" $
+          eval (allTrue theConjuncts) env `shouldBe` eval f env
+
+    it "conjuncts collision" $ do
+      let (a, b, c, d) = (Var "a", Var "b", Var "c", Var "d")
+          f = And (Not (And a b)) (Not (Not (And c d)))
+      isJust (dpll (tseitin f)) `shouldBe` isJust (solve f)
+
   describe "bits" $ do
     it "iff" $ do
       eval (iff (Const True) (Const True)) noEnv `shouldBe` True
