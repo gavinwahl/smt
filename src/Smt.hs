@@ -7,6 +7,7 @@ import Data.Tuple (swap)
 import qualified Data.Set as Set
 import Control.Monad (replicateM)
 
+import qualified Dpll
 import qualified Dimacs
 
 
@@ -126,7 +127,7 @@ literalAssign literal@(Literal polarity var) (CNF clauses) =
     removeNegation (Clause literals) = Clause $ filter (/= Literal (not polarity) var) literals
 
 dpll :: (Ord v) => CNF v -> Maybe [Literal v]
-dpll formula = map (decodeDimacsLiteral intToV) <$> Dimacs.dpll nVars ints
+dpll formula = map (decodeDimacsLiteral intToV) <$> Dpll.dpll nVars ints
   where
     (ints, intToV) = encodeDimacs formula
     nVars = Map.size intToV

@@ -10,7 +10,7 @@ import qualified Data.Map.Strict as StrictMap
 import qualified Data.IntMap.Lazy as IML
 import Control.Monad.State
 import Control.Monad
-import qualified Dimacs
+import qualified Dpll
 import Data.Maybe (mapMaybe)
 import Data.Tuple (swap)
 import Data.Bits (testBit)
@@ -174,7 +174,7 @@ stripLits :: [Lit] -> [Int]
 stripLits = map getLit
 
 solveCircuit :: Build Lit -> Maybe [(String, Bool)]
-solveCircuit build = formatSolution <$> Dimacs.dpll (lastVariable finalState) (clausesFor rootLit finalState)
+solveCircuit build = formatSolution <$> Dpll.dpll (lastVariable finalState) (clausesFor rootLit finalState)
   where
     (rootLit, finalState) = runState build freshBuildState
     formatSolution :: [Int] -> [(String, Bool)]
