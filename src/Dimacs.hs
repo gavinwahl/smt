@@ -3,11 +3,8 @@ module Dimacs where
 import qualified Data.IntSet as IS
 import Data.STRef
 import Data.Array.ST
-import Data.Array.Unsafe (unsafeFreeze)
-import Data.Array.Unboxed
 import Control.Monad.ST
 import Control.Monad
-import Data.List
 
 
 buildUnitPropagationState :: Int -> [[Int]] -> ST s (STArray s Int IS.IntSet, STArray s Int IS.IntSet, STRef s [Int])
