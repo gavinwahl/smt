@@ -13,6 +13,7 @@ import Bits
 import Smt
 import Euf
 import qualified Circuit as C
+import qualified Rup
 import Circuit ((.+), (.==))
 
 
@@ -437,6 +438,30 @@ main = hspec $ do
                         [("y." ++ show i, testBit b i) | i <- [0..bits - 1]]
              in
                     C.evalWord action env `shouldBe` (a + b) `mod` (2^bits)
+
+  describe "RUP" $ do
+    let formula = [[1,2], [1,-2], [-1,2], [-1,-2]]
+    it "empty proof" $ do
+      Rup.runRup formula [] `shouldBe` Right ()
+    it "unit propagation alone" $ do
+      Rup.runRup [[1], [-1]] [[]] `shouldBe` Right ()
+    it "valid proof" $ do
+      Rup.runRup formula [[1], []] `shouldBe` Right ()
+    it "tautology" $ do
+      Rup.runRup [[-1, 1]] [[-1, 1]] `shouldBe` Right ()
+    it "doesn't follow" $ do
+      Rup.runRup [[1, 2]] [[1]] `shouldBe` Left (0, [1])
+    it "wrong order" $ do
+      Rup.runRup [[1, 2]] [[1, 2], [1]] `shouldBe` Left (1, [1])
+    it "stops on first bad lemma" $ do
+      Rup.runRup [[1, 2]] [[1], [2]] `shouldBe` Left (0, [1])
+    it "claim is false" $ do
+      Rup.runRup ([]:formula) [[1], []] `shouldBe` Right ()
+    it "empty list" $ do
+      Rup.runRup [] [] `shouldBe` Right ()
+      Rup.runRup [] [[]] `shouldBe` Left (0, [])
+    it "variable in proof but not claim" $ do
+      Rup.runRup [[1,2]] [[3,1,2], []] `shouldBe` Left (1, [])
 
 classesToEnv :: [[Term]] -> Env Atom
 classesToEnv classes (Equal a b) = any (\cls -> a `elem` cls && b `elem` cls) classes
