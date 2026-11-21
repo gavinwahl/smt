@@ -3,13 +3,15 @@
 module GrowVec (
   new, push, pop, height, clear, toList, read, fromVec,
   slice, forM_, foldM', replicate, modify, filterM, fromList,
+  truncate,
   GrowVec
 ) where
 
-import Prelude hiding (length, read, replicate)
+import Prelude hiding (length, read, replicate, truncate)
 import Data.Primitive.PrimVar
 import Data.Primitive.MutVar
 import Control.Monad.Primitive
+import Control.Monad (when)
 import qualified Data.Vector.Unboxed as VU
 import qualified Data.Vector.Unboxed.Mutable as VUM
 
@@ -145,3 +147,14 @@ contents stack = do
   vec <- readMutVar $ items stack
   sz <- readPrimVar $ size stack
   return $ VUM.slice 0 sz vec
+
+{-# INLINE truncate #-}
+truncate :: PrimMonad m => GrowVec (PrimState m) a -> Int -> m ()
+truncate stack newSize = do
+  sz <- readPrimVar (size stack)
+  when (newSize > sz) $ reportError "truncate cannot grow a GrowVec"
+  writePrimVar (size stack) newSize
+
+{-# NOINLINE reportError #-}
+reportError :: String -> a
+reportError = error

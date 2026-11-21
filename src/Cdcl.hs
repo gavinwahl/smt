@@ -9,7 +9,6 @@ import Control.Monad
 import Data.Primitive.PrimVar
 import Control.Monad.Primitive
 import qualified Data.Set as S
-import Data.Maybe
 import Test.Inspection
 
 import qualified Data.Vector.Unboxed as VU
@@ -100,12 +99,12 @@ cdclCore nVars formula debug emitRup
       falseCount <- GrowVec.replicate nClauses (0::Int)
       varLevel <- newVarMap nVars 0
       varReason <- newVarMap nVars 0
-      (queue :: GrowVec.GrowVec s (Lit, ClauseIdx))  <- GrowVec.new nClauses
+      (queue :: GrowVec.GrowVec s (Lit, ClauseIdx)) <- GrowVec.new nClauses
       currentLevel <- newPrimVar (0::Int)
       (trail :: GrowVec.GrowVec s Lit) <- GrowVec.new nVars
       (stack :: GrowVec.GrowVec s Int) <- GrowVec.new 10
       activity <- newVarMap nVars 0.0
-      (inc :: PrimVar s Double) <- newPrimVar 1
+      incRef :: PrimVar s Double <- newPrimVar 1
 
       let
         literalValue :: Lit -> ST s Int
@@ -188,20 +187,14 @@ cdclCore nVars formula debug emitRup
                   return ok
               Nothing -> return (-1)
 
-        undoToMark mark = do
-          h <- GrowVec.height trail
-          when (h > mark) $ do
-            popped <- GrowVec.pop trail
-            case popped of
-              Just lit -> unassign lit >> undoToMark mark
-              Nothing -> error "the trail is shorter than the mark"
-
         undoTo :: Int -> ST s ()
         undoTo toLevel = {-# SCC "undoTo" #-} do
-          level <- readPrimVar currentLevel
-          forM_ [1..level - toLevel] $ \_ -> do
-            levelMark <- GrowVec.pop stack
-            undoToMark $ fromJust levelMark
+          mark <- GrowVec.read stack toLevel
+          h <- GrowVec.height trail
+          forM_ [h - 1, h - 2 .. mark] $ \n -> do
+            GrowVec.read trail n >>= unassign
+          GrowVec.truncate trail mark
+          GrowVec.truncate stack toLevel
           writePrimVar currentLevel toLevel
 
         unassign lit = do
@@ -212,12 +205,12 @@ cdclCore nVars formula debug emitRup
             GrowVec.modify falseCount (subtract 1) clausIdx
 
         touchLit l = do
-          inc' <- readPrimVar inc
+          inc <- readPrimVar incRef
           value <- readVarMap activity (var l)
-          let after = value + inc'
+          let after = value + inc
           writeVarMap activity (var l) after
           when (after >= 1e100) $ do
-             modifyPrimVar inc (/1e100)
+             modifyPrimVar incRef (/1e100)
              forM_ (allVars nVars) $ modifyVarMap activity (/1e100)
 
         analysis c = {-# SCC analysis #-} do
@@ -243,7 +236,7 @@ cdclCore nVars formula debug emitRup
           stackHeight <- GrowVec.height trail
           clause <- clauseAt db c
           VU.forM_ clause touchLit
-          modifyPrimVar inc (/0.95)
+          modifyPrimVar incRef (/0.95)
           learned <- loop (stackHeight - 1) $ clauseToSet clause
           filtered <- filterM (fmap (/= 0) . readVarMap varLevel . var) $ S.toList learned
           emitRup $ map toDimacs filtered
