@@ -7,6 +7,7 @@ import Data.Maybe
 import qualified Data.IntSet as IS
 import qualified Data.Vector.Unboxed as VU
 import Data.List
+import qualified Test.Inspection as TI
 
 import qualified Cdcl
 import qualified Dpll
@@ -67,3 +68,8 @@ spec = describe "CDCL" $ do
       let (rup, _) = Cdcl.cdclRup nVars cnf
       runRup cnf rup `shouldBe` Right ()
       when (isNothing $ Dpll.dpll nVars cnf) $ last rup `shouldBe` []
+
+  it "inspection test" $ do
+    case Cdcl.inspectionTestResult of
+        TI.Success _   -> pure ()
+        TI.Failure err -> expectationFailure (take 1000 err)

@@ -2,14 +2,14 @@
 
 module GrowVec (
   new, push, pop, height, clear, toList, read, fromVec,
-  slice, forM_, foldM', replicate, modify, GrowVec
+  slice, forM_, foldM', replicate, modify, filterM, fromList,
+  GrowVec
 ) where
 
 import Prelude hiding (length, read, replicate)
 import Data.Primitive.PrimVar
 import Data.Primitive.MutVar
 import Control.Monad.Primitive
-import Control.Monad (when)
 import qualified Data.Vector.Unboxed as VU
 import qualified Data.Vector.Unboxed.Mutable as VUM
 
@@ -19,6 +19,7 @@ data GrowVec s a = GrowVec
   , size :: PrimVar s Int
   }
 
+{-# INLINEABLE new #-}
 new :: (PrimMonad m, VUM.Unbox a) => Int -> m (GrowVec (PrimState m) a)
 new capacity = do
   items <- newMutVar =<< VUM.new capacity
@@ -45,7 +46,7 @@ grow stack = do
   writeMutVar (items stack) grown
   return grown
 
-{-# INLINABLE pop #-}
+{-# INLINE pop #-}
 pop :: (PrimMonad m, VUM.Unbox a) => GrowVec (PrimState m) a -> m (Maybe a)
 pop stack = do
   sz <- readPrimVar (size stack)
@@ -58,71 +59,89 @@ pop stack = do
       writePrimVar (size stack) newSize
       return (Just x)
 
-{-# INLINABLE height #-}
+{-# INLINE height #-}
 height :: (PrimMonad m) => GrowVec (PrimState m) a -> m Int
 height stack = readPrimVar (size stack)
 
-{-# INLINABLE clear #-}
+{-# INLINE clear #-}
 clear :: PrimMonad m => GrowVec (PrimState m) a -> m ()
 clear stack = writePrimVar (size stack) 0
 
-{-# INLINEABLE toList #-}
+{-# INLINE toList #-}
 toList :: PrimMonad m => VUM.Unbox a => GrowVec (PrimState m) a -> m [a]
 toList stack = do
-  sz <- readPrimVar (size stack)
-  vec <- readMutVar $ items stack
-  VUM.foldr (:) [] (VUM.slice 0 sz vec)
+  VUM.foldr (:) [] =<< contents stack
 
-{-# INLINABLE read #-}
+{-# INLINE read #-}
 read :: (PrimMonad m, VUM.Unbox a) => GrowVec (PrimState m) a -> Int -> m a
 read stack idx = do
-  vec <- readMutVar $ items stack
-  sz <- readPrimVar $ size stack
-  when (idx >= sz || idx < 0) $ reportError $ "read index " ++ show idx ++ "out of bounds: " ++ show sz
-  VUM.unsafeRead vec idx
+  live <- contents stack
+  VUM.read live idx
 
-{-# INLINEABLE fromVec #-}
+{-# INLINE fromVec #-}
 fromVec :: (PrimMonad m, VUM.Unbox a) => VU.Vector a -> m (GrowVec (PrimState m) a)
 fromVec vec = do
   items <- newMutVar =<< VU.thaw vec
   size <- newPrimVar $ VU.length vec
   return $ GrowVec { .. }
 
-{-# INLINABLE slice #-}
+{-# INLINE slice #-}
 slice :: (PrimMonad m, VUM.Unbox a) => Int -> Int -> GrowVec (PrimState m) a -> m (VUM.MVector (PrimState m) a)
 slice start length stack = do
-  vec <- readMutVar $ items stack
-  return $ VUM.slice start length vec
+  live <- contents stack
+  return $ VUM.slice start length live
 
 {-# INLINE forM_ #-}
 forM_ :: (PrimMonad m, VUM.Unbox a) => GrowVec (PrimState m) a -> (a -> m b) -> m ()
 forM_ stack f = do
-  sz <- readPrimVar (size stack)
-  vec <- readMutVar (items stack)
-  VUM.forM_ (VUM.slice 0 sz vec) f
+  live <- contents stack
+  VUM.forM_ live f
 
 {-# INLINE foldM' #-}
 foldM' :: (PrimMonad m, VUM.Unbox a) => (b -> a -> m b) -> b -> GrowVec (PrimState m) a -> m b
 foldM' f b stack = do
-  sz <- readPrimVar (size stack)
-  vec <- readMutVar (items stack)
-  VUM.foldM' f b (VUM.slice 0 sz vec)
+  VUM.foldM' f b =<< contents stack
 
-{-# INLINABLE replicate #-}
+{-# INLINE replicate #-}
 replicate :: (PrimMonad m, VUM.Unbox a) => Int -> a -> m (GrowVec (PrimState m) a)
 replicate n x = do
   items <- newMutVar =<< VUM.replicate n x
   size <- newPrimVar n
   return $ GrowVec { items, size }
 
-{-# INLINABLE modify #-}
+{-# INLINE modify #-}
 modify :: (PrimMonad m, VUM.Unbox a) => GrowVec (PrimState m) a -> (a -> a) -> Int -> m ()
 modify stack f idx = do
-  vec <- readMutVar (items stack)
-  sz <- readPrimVar (size stack)
-  when (idx >= sz || idx < 0) $ reportError $ "modify index " ++ show idx ++ "out of bounds: " ++ show sz
-  VUM.unsafeModify vec f idx
+  live <- contents stack
+  VUM.modify live f idx
 
-{-# NOINLINE reportError #-}
-reportError :: String -> a
-reportError = error
+-- | In-place filter.
+{-# INLINE filterM #-}
+filterM :: (PrimMonad m, VUM.Unbox a) => (a -> m Bool) -> GrowVec (PrimState m) a -> m ()
+filterM f stack = do
+    live <- contents stack
+    let step wp val = do
+          satisfied <- f val
+          if satisfied
+             then do
+               VUM.write live wp val
+               return (wp + 1)
+            else
+               return wp
+    wp <- VUM.foldM' step 0 live
+    writePrimVar (size stack) wp
+
+{-# INLINE fromList #-}
+fromList :: (PrimMonad m, VUM.Unbox a) => [a] -> m (GrowVec (PrimState m) a)
+fromList xs = do
+  vec <- VU.unsafeThaw $ VU.fromList xs
+  items <- newMutVar vec
+  size <- newPrimVar $ VUM.length vec
+  return $ GrowVec { items, size }
+
+{-# INLINE contents #-}
+contents :: (PrimMonad m, VUM.Unbox a) => GrowVec (PrimState m) a -> m (VUM.MVector (PrimState m) a)
+contents stack = do
+  vec <- readMutVar $ items stack
+  sz <- readPrimVar $ size stack
+  return $ VUM.slice 0 sz vec

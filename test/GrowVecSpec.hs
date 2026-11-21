@@ -26,3 +26,16 @@ spec = describe "GrowVec" $ do
     GrowVec.height stack >>= (`shouldBe` 1)
     GrowVec.clear stack
     GrowVec.height stack >>= (`shouldBe` 0)
+
+  it "filter property" $ property $
+    \(Fn (f :: Int -> Bool)) (xs::[Int]) -> do
+      stack <- GrowVec.fromList xs
+      GrowVec.filterM (return . f) stack
+      GrowVec.toList stack >>= (`shouldBe` filter f xs)
+
+  it "filter overread" $ do
+    stack <- GrowVec.new @IO @Int 10
+    GrowVec.push stack 1
+    GrowVec.push stack 2
+    GrowVec.filterM (return . const True) stack
+    GrowVec.toList stack >>= (`shouldBe` [1, 2])

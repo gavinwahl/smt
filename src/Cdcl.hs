@@ -1,4 +1,5 @@
-{-# LANGUAGE RecordWildCards #-}
+{-# LANGUAGE RecordWildCards, TemplateHaskell #-}
+{-# OPTIONS_GHC -fplugin=Test.Inspection.Plugin #-}
 module Cdcl where
 
 import Data.List (nub)
@@ -9,6 +10,7 @@ import Data.Primitive.PrimVar
 import Control.Monad.Primitive
 import qualified Data.IntSet as IS
 import Data.Maybe
+import Test.Inspection
 
 import qualified Data.Vector.Unboxed as VU
 import qualified Data.Vector.Unboxed.Mutable as VUM
@@ -336,3 +338,18 @@ assert reason cond = unless cond (error reason)
 
 clauseToSet :: Clause -> IS.IntSet
 clauseToSet = VU.foldl' (flip IS.insert) IS.empty
+
+inspectionTestResult :: Result
+inspectionTestResult = $(inspectTest $ mkObligation 'cdcl (NoUseOf
+  -- these must be inlined
+  [ 'GrowVec.push
+  , 'GrowVec.pop
+  , 'GrowVec.height
+  , 'GrowVec.clear
+  , 'GrowVec.read
+  , 'GrowVec.modify
+  , 'GrowVec.forM_
+  , 'GrowVec.foldM'
+  , 'GrowVec.filterM
+  , 'GrowVec.slice
+  ]))
