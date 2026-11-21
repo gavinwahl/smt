@@ -1,11 +1,37 @@
+{-# LANGUAGE OverloadedStrings #-}
 module Dimacs where
 
+import qualified Data.ByteString.Char8 as BS
 import qualified Data.IntSet as IS
 import Data.STRef
 import Data.Array.ST
 import Control.Monad.ST
 import Control.Monad
 
+
+-- | The variable count and the clauses of a DIMACS CNF file.
+parseDimacs :: BS.ByteString -> (Int, [[Int]])
+parseDimacs input = case filter (not . BS.isPrefixOf "c") (BS.lines input) of
+  header : body
+    | ["p", "cnf", variableCount, _] <- BS.words header ->
+        let nVars = readInt variableCount
+            literal token
+              | abs lit > nVars = error ("literal " ++ show lit ++ " is outside the header's " ++ show nVars ++ " variables")
+              | otherwise = lit
+              where lit = readInt token
+            -- SATLIB files end with a % line and a stray 0.
+            tokens = takeWhile (/= "%") (concatMap BS.words body)
+        in (nVars, splitClauses (map literal tokens))
+  _ -> error "a DIMACS file starts with a p cnf header"
+  where
+    readInt token = case BS.readInt token of
+      Just (n, rest) | BS.null rest -> n
+      _ -> error ("not an integer: " ++ BS.unpack token)
+
+    splitClauses [] = []
+    splitClauses literals = case break (== 0) literals of
+      (clause, _ : rest) -> clause : splitClauses rest
+      (_, []) -> error "the last clause has no terminating 0"
 
 buildUnitPropagationState :: Int -> [[Int]] -> ST s (STArray s Int IS.IntSet, STArray s Int IS.IntSet, STRef s [Int])
 buildUnitPropagationState nVars clauseList = do

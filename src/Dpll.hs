@@ -8,7 +8,7 @@ import qualified Data.Vector.Unboxed as VU
 import qualified Data.Vector.Unboxed.Mutable as VUM
 import qualified Data.Vector.Strict as V
 
-import Stack
+import qualified GrowVec
 
 
 -- literal's index into the occurrences vector
@@ -39,8 +39,8 @@ dpll nVars formula
       falseCount <- VUM.replicate (V.length clauses) (0::Int)
       -- Up to one literal per clause, because several clauses can make the same
       -- literal unit before it's assigned, plus 1 for the decision.
-      queue <- newStack (V.length clauses + 1)
-      trail <- newStack nVars
+      queue <- GrowVec.new (V.length clauses + 1)
+      trail <- GrowVec.new nVars
 
       let literalValue l = do
             sign <- VUM.read assignment (abs l)
@@ -54,7 +54,7 @@ dpll nVars formula
               -1 -> return False  -- already false, conflict
               _ -> do
                     VUM.write assignment (abs lit) $ signum lit
-                    push trail lit
+                    GrowVec.push trail lit
                     VU.forM_ (occurrences V.! litIndex lit) $ \c -> do
                       VUM.modify trueCount (+1) c
                     -- visit every clause even after a conflict, because
@@ -79,24 +79,24 @@ dpll nVars formula
                       val <- literalValue lit
                       if val == 0 then return lit else go (i + 1)
             unassigned <- go 0
-            push queue unassigned
+            GrowVec.push queue unassigned
 
           propagate = do
-            pending <- pop queue
+            pending <- GrowVec.pop queue
             case pending of
                 Just lit -> do
                   ok <- assign lit
                   if ok then
                     propagate
                   else do
-                    clear queue
+                    GrowVec.clear queue
                     return False
                 Nothing -> return True
 
           undoTo mark = do
-            h <- height trail
+            h <- GrowVec.height trail
             when (h > mark) $ do
-              popped <- pop trail
+              popped <- GrowVec.pop trail
               case popped of
                 Just lit -> unassign lit >> undoTo mark
                 Nothing -> error "the trail is shorter than the mark"
@@ -117,8 +117,8 @@ dpll nVars formula
                   Just v -> tryLiteral v `orM` tryLiteral (negate v)
 
           tryLiteral lit = do
-            mark <- height trail
-            push queue lit
+            mark <- GrowVec.height trail
+            GrowVec.push queue lit
             found <- search
             unless found (undoTo mark)
             return found
@@ -133,12 +133,12 @@ dpll nVars formula
 
       forM_ clauses $ \clause -> do
         when (VU.length clause == 1) $ do
-          push queue (VU.unsafeIndex clause 0)
+          GrowVec.push queue (VU.unsafeIndex clause 0)
 
       ok <- search
       if ok
         then do
-          satisfying <- toList trail
+          satisfying <- GrowVec.toList trail
           return $ Just satisfying
         else
           return Nothing

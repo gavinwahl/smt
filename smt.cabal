@@ -7,13 +7,13 @@ build-type:    Simple
 common shared
   default-language: GHC2021
   ghc-options:      -Wall
-  build-depends:    base, mtl, containers, array, vector, primitive
+  build-depends:    base, mtl, containers>=0.8.1, array, vector, primitive, bytestring
 
 library
   import:          shared
   hs-source-dirs:  src
   build-depends:   repl-print
-  exposed-modules: Bits, Smt, Sudoku, Dimacs, Euf, Circuit, Stack, Dpll, Rup
+  exposed-modules: Bits, Smt, Sudoku, Dimacs, Euf, Circuit, GrowVec, Dpll, Rup, Cdcl
   ghc-options:     -interactive-print=Repl.replPrint
 
 test-suite smt
@@ -21,9 +21,10 @@ test-suite smt
   type:           exitcode-stdio-1.0
   hs-source-dirs: test
   main-is:        Main.hs
+  other-modules:  CdclSpec, GrowVecSpec
   build-depends:  smt, hspec, QuickCheck
 
-executable sudoku
+executable sat
   import:         shared
   hs-source-dirs: app
   main-is:        Main.hs

@@ -16,6 +16,9 @@ import qualified Circuit as C
 import qualified Rup
 import Circuit ((.+), (.==))
 
+import qualified CdclSpec
+import qualified GrowVecSpec
+
 
 variablePool :: Gen String
 variablePool = elements ["a", "b", "c", "d"]
@@ -66,6 +69,9 @@ isUnitClause _ = False
 
 main :: IO ()
 main = hspec $ do
+  describe "CDCL" CdclSpec.spec
+  describe "GrowVec" GrowVecSpec.spec
+
   describe "eval" $ do
     it "var" $ do
       let env x = x == "x"
