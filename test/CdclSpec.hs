@@ -8,10 +8,12 @@ import qualified Data.IntSet as IS
 import qualified Data.Vector.Unboxed as VU
 import Data.List
 import qualified Test.Inspection as TI
+import qualified Data.Set as S
 
 import qualified Cdcl
 import qualified Dpll
 import Rup
+import Lits (toDimacs, fromDimacs)
 
 arbitraryLiteral :: Int -> Gen Int
 arbitraryLiteral nVars = oneof [choose (-nVars, -1), choose (1, nVars)]
@@ -58,7 +60,7 @@ spec = describe "CDCL" $ do
   it "resolution" $ do
     let
       resolveHelper :: Int -> [Int] -> [Int] -> [Int]
-      resolveHelper on working with = IS.toList $ Cdcl.resolve on (IS.fromList working) (VU.fromList with)
+      resolveHelper on working with = map toDimacs $ S.toList $ Cdcl.resolve (fromDimacs on) (S.fromList $ map fromDimacs working) (VU.fromList $ map fromDimacs with)
     resolveHelper (-13) [-11, 13] [-12, -13] `shouldBe` [-12, -11]
     resolveHelper 12 [-11, -12] [-1, -11, 12] `shouldBe` [-11, -1]
     resolveHelper 5 [5] [-5] `shouldBe` []
