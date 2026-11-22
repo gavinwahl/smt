@@ -19,7 +19,7 @@ arbitraryLiteral nVars = oneof [choose (-nVars, -1), choose (1, nVars)]
 
 arbitraryThreeSat :: Gen (Int, [[Int]])
 arbitraryThreeSat = do
-  nVars <- choose (10, 40)
+  nVars <- choose (10, 100)
   nClauses <- choose (round $ fromIntegral nVars * (3.2::Double), nVars * 5)
   clauses <- replicateM nClauses $ replicateM 3 $ arbitraryLiteral nVars
   nUnitClauses <- choose (0, 4)

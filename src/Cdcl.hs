@@ -7,10 +7,12 @@ import Control.Monad.ST
 import Data.STRef
 import Control.Monad
 import Data.Primitive.PrimVar
+import Data.Primitive.Types
 import Control.Monad.Primitive
 import qualified Data.Vector.Unboxed.Mutable as VUM
 import qualified Data.Set as S
 import Test.Inspection
+import Data.Bits (countLeadingZeros, finiteBitSize, shiftL)
 
 import qualified Data.Vector.Unboxed as VU
 
@@ -74,6 +76,24 @@ buildWatches nVars db = do
       GrowVec.push (watches `atLit` lit2) c
   return watches
 
+lubyAt :: Int -> Int
+lubyAt i
+  | i <= 0    = error "Index must be >= 1"
+  | i == full = 1 `shiftL` (k - 1)
+  | otherwise = lubyAt (i - (1 `shiftL` (k - 1)) + 1)
+  where
+    -- k is the smallest integer such that 2^k - 1 >= i
+    k    = finiteBitSize i - countLeadingZeros i
+    full = (1 `shiftL` k) - 1
+
+{-# INLINE modifyAndReadPrimVar #-}
+modifyAndReadPrimVar :: (Prim a, PrimMonad m) => PrimVar (PrimState m) a -> (a -> a) -> m a
+modifyAndReadPrimVar ref f = do
+  x <- readPrimVar ref
+  let newVal = f x
+  writePrimVar ref newVal
+  return newVal
+
 type ClauseIdx = Int
 type Clause = VU.Vector Lit
 type Level = Int
@@ -102,11 +122,13 @@ cdclCore nVars formula debug emitRup
       varLevel <- newVarMap nVars 0
       varReason <- newVarMap nVars 0
       (queue :: GrowVec.GrowVec s (Lit, ClauseIdx)) <- GrowVec.new nClauses
-      currentLevelRef <- newPrimVar (0::Int)
       (trail :: GrowVec.GrowVec s Lit) <- GrowVec.new nVars
       (stack :: GrowVec.GrowVec s Int) <- GrowVec.new 10
       activity <- newVarMap nVars 0.0
       incRef :: PrimVar s Double <- newPrimVar 1
+      restartBudgetRef <- newPrimVar (100::Int)
+      restartsRef <- newPrimVar (0::Int)
+      phases <- newVarMap nVars (1::Int)
 
       let
         literalValue :: Lit -> ST s Int
@@ -122,8 +144,9 @@ cdclCore nVars formula debug emitRup
             1 -> return (-1)  -- already true
             -1 -> return reason -- already false, conflict
             _ -> do
+                writeVarMap phases (var lit) $ sign lit
                 writeVarMap assignment (var lit) $ sign lit
-                readPrimVar currentLevelRef >>= writeVarMap varLevel (var lit)
+                GrowVec.height stack >>= writeVarMap varLevel (var lit)
                 writeVarMap varReason (var lit) reason
                 GrowVec.push trail lit
                 falsifyWatches (neg lit)
@@ -238,13 +261,15 @@ cdclCore nVars formula debug emitRup
 
         undoTo :: Int -> ST s ()
         undoTo toLevel = {-# SCC "undoTo" #-} do
-          mark <- GrowVec.read stack toLevel
-          h <- GrowVec.height trail
-          forM_ [h - 1, h - 2 .. mark] $ \n -> do
-            GrowVec.read trail n >>= unassign
-          GrowVec.truncate trail mark
+          height <- GrowVec.height stack
+          assert "can't undo up" $ toLevel <= height
+          when (toLevel < height) $ do
+            mark <- GrowVec.read stack toLevel
+            h <- GrowVec.height trail
+            forM_ [h - 1, h - 2 .. mark] $ \n -> do
+              GrowVec.read trail n >>= unassign
+            GrowVec.truncate trail mark
           GrowVec.truncate stack toLevel
-          writePrimVar currentLevelRef toLevel
 
         unassign lit = do
           writeVarMap assignment (var lit) 0
@@ -259,7 +284,7 @@ cdclCore nVars formula debug emitRup
              forM_ (allVars nVars) $ modifyVarMap activity (/1e100)
 
         analysis c = {-# SCC analysis #-} do
-          currentLevel <- readPrimVar currentLevelRef
+          currentLevel <- GrowVec.height stack
 
           let annotate = VUM.foldM' annotateLitLevel S.empty
               annotateLitLevel set lit = do
@@ -303,12 +328,13 @@ cdclCore nVars formula debug emitRup
           when debug $ checkReasonInvariant c
           if c /= -1
              then do
-               level <- readPrimVar currentLevelRef
+               modifyPrimVar restartBudgetRef (subtract 1)
+               level <- GrowVec.height stack
                if level == 0
                  then do
                    emitRup []
                    return Nothing
-                else do
+                 else do
                   (backjump, learned) <- analysis c
                   undoTo backjump
                   learnedClauseIdx <- addClause db learned
@@ -319,7 +345,12 @@ cdclCore nVars formula debug emitRup
                     _ -> return ()
                   GrowVec.push queue (head learned, learnedClauseIdx)
                   search
-             else do
+            else do
+              budget <- readPrimVar restartBudgetRef
+              when (budget <= 0) $ do
+                restarts <- modifyAndReadPrimVar restartsRef (1+)
+                writePrimVar restartBudgetRef (100 * lubyAt restarts)
+                undoTo 0
               when debug checkWatchesInvariant
               nextBranch <- chooseNextBranch
               case nextBranch of
@@ -327,10 +358,10 @@ cdclCore nVars formula debug emitRup
                   satisfying <- GrowVec.toList trail
                   return $ Just $ map toDimacs satisfying
                 Just v -> do
-                  modifyPrimVar currentLevelRef (+1)
+                  phase <- readVarMap phases v
                   mark <- GrowVec.height trail
                   GrowVec.push stack mark
-                  GrowVec.push queue (positive v, -1)
+                  GrowVec.push queue (withSign v phase, -1)
                   search
 
         chooseNextBranch = {-# SCC "chooseNextBranch" #-}

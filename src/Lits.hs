@@ -4,7 +4,7 @@ module Lits (
   Lit, Var, fromDimacs, toDimacs, var, neg, sign, positive,
   VarMap, newVarMap, readVarMap, writeVarMap, modifyVarMap,
   LitMap, newLitMap, atLit, allVars, ifoldVarsM', foldLitsM',
-  litMapToList
+  litMapToList, withSign, varMapToList
 ) where
 
 import Control.Monad.ST
@@ -53,6 +53,9 @@ sign (Lit l) = signum l
 positive :: Var -> Lit
 positive (Var v) = Lit v
 
+withSign :: Var -> Int -> Lit
+withSign (Var v) s = Lit (s * v)
+
 -- A mutable array with one element per variable.
 newtype VarMap s a = VarMap (VUM.MVector s a)
 
@@ -79,6 +82,9 @@ allVars nVars = map Var [1..nVars]
 {-# INLINE ifoldVarsM' #-}
 ifoldVarsM' :: VUM.Unbox a => (b -> Var -> a -> ST s b) -> b -> VarMap s a -> ST s b
 ifoldVarsM' f b (VarMap vec) = VUM.ifoldM' (\acc i x -> f acc (Var (i + 1)) x) b (VUM.drop 1 vec)
+
+varMapToList :: VUM.Unbox a => VarMap s a -> ST s [a]
+varMapToList (VarMap vec) = VUM.foldr (:) [] vec
 
 -- An immutable array with one element per literal.
 newtype LitMap a = LitMap (V.Vector a)
