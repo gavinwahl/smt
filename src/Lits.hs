@@ -4,7 +4,7 @@ module Lits (
   Lit, Var, fromDimacs, toDimacs, var, neg, sign, positive,
   VarMap, newVarMap, readVarMap, writeVarMap, modifyVarMap,
   LitMap, newLitMap, atLit, allVars, ifoldVarsM', foldLitsM',
-  litMapToList, withSign, varMapToList
+  litMapToList, withSign, varMapToList, forLitsM_
 ) where
 
 import Control.Monad.ST
@@ -104,6 +104,10 @@ litIndex (Lit l) = if l > 0 then 2 * l else 2 * (-l) + 1
 {-# INLINE foldLitsM' #-}
 foldLitsM' :: (Monad m, VUM.Unbox a) => (a -> b -> m a) -> a -> LitMap b -> m a
 foldLitsM' f b (LitMap vec) = V.foldM' f b vec
+
+{-# INLINE forLitsM_ #-}
+forLitsM_ :: (Monad m) => LitMap a -> (a -> m b) -> m ()
+forLitsM_ (LitMap vec) = V.forM_ vec
 
 litMapToList :: LitMap a -> [a]
 litMapToList (LitMap vec) = V.toList vec

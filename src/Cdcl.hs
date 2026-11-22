@@ -2,7 +2,7 @@
 {-# OPTIONS_GHC -fplugin=Test.Inspection.Plugin #-}
 module Cdcl where
 
-import Data.List (nub)
+import Data.List (nub, sortOn)
 import Control.Monad.ST
 import Data.STRef
 import Control.Monad
@@ -13,6 +13,8 @@ import qualified Data.Vector.Unboxed.Mutable as VUM
 import qualified Data.Set as S
 import Test.Inspection
 import Data.Bits (countLeadingZeros, finiteBitSize, shiftL)
+import Data.Ord
+import GHC.Stack
 
 import qualified Data.Vector.Unboxed as VU
 
@@ -22,12 +24,18 @@ import Lits
 data ClauseDB s = ClauseDB
   { literals :: !(GrowVec.GrowVec s Lit)
   , starts :: !(GrowVec.GrowVec s Int)
+  , originalClauseCount :: !Int
+    -- either LBD score or -1 for deleted
+  , lbds :: !(GrowVec.GrowVec s Int)
   }
 
 buildClauseDb :: (PrimMonad m) => [[Lit]] -> m (ClauseDB (PrimState m))
 buildClauseDb formula = do
     literals <- GrowVec.fromVec literalVec
-    starts <- GrowVec.fromVec $ VU.fromList startList
+    let startsVec = VU.fromList startList
+        originalClauseCount = VU.length startsVec - 1
+    starts <- GrowVec.fromVec startsVec
+    lbds <- GrowVec.replicate originalClauseCount 0
     return ClauseDB { .. }
   where
     -- Remove repeated literals because the watched literals must be different.
@@ -48,26 +56,55 @@ clauseDbToList db = do
 
 -- may not be retained across addClause
 {-# INLINE borrowClause #-}
-borrowClause :: (PrimMonad m) => ClauseDB (PrimState m) -> Int -> m (VUM.MVector (PrimState m) Lit)
+borrowClause :: (HasCallStack, PrimMonad m) => ClauseDB (PrimState m) -> Int -> m (VUM.MVector (PrimState m) Lit)
 borrowClause db idx = do
   starts <- GrowVec.borrow (starts db)
   start <- VUM.read starts idx
   end <- VUM.read starts (idx + 1)
   GrowVec.slice start (end - start) (literals db)
 
-addClause :: (PrimMonad m) => ClauseDB (PrimState m) -> [Lit] -> m Int
-addClause db@ClauseDB { literals, starts } clause = do
+addLearnedClause :: (PrimMonad m) => ClauseDB (PrimState m) -> [Lit] -> Int -> m Int
+addLearnedClause db@ClauseDB { .. } clause lbd = do
   forM_ clause $ GrowVec.push literals
   count <- getClauseCount db
   end <- GrowVec.read starts count
   GrowVec.push starts (end + length clause)
+  GrowVec.push lbds lbd
   return count
+
+deleteClause :: (PrimMonad m) => ClauseDB (PrimState m) -> ClauseIdx -> m ()
+deleteClause db i = do
+  GrowVec.write (lbds db) i (-1)
+
+learnedClauseCount :: (PrimMonad m) => ClauseDB (PrimState m) -> m Int
+learnedClauseCount db = do
+  count <- getClauseCount db
+  return $ count - originalClauseCount db
+
+isClauseDeleted :: (PrimMonad m) => ClauseDB (PrimState m) -> ClauseIdx -> m Bool
+isClauseDeleted db i = do
+  lbd <- GrowVec.read (lbds db) i
+  return $ lbd == -1
+
+liveClauses :: (PrimMonad m) => ClauseDB (PrimState m) -> m [ClauseIdx]
+liveClauses db = do
+    count <- getClauseCount db
+    filterM (fmap not . isClauseDeleted db) [0..count-1]
+
+learnedClauseInfo :: (PrimMonad m) => ClauseDB (PrimState m) -> m [(ClauseIdx, Int, Int)]
+learnedClauseInfo db = do
+  count <- getClauseCount db
+  liveIndices <- filterM (fmap not . isClauseDeleted db) [originalClauseCount db..count-1]
+  forM liveIndices $ \i -> do
+    lbd <- GrowVec.read (lbds db) i
+    clause <- borrowClause db i
+    return (i, lbd, VUM.length clause)
 
 buildWatches :: (PrimMonad m) => Int -> ClauseDB (PrimState m) -> m (LitMap (GrowVec.GrowVec (PrimState m) ClauseIdx))
 buildWatches nVars db = do
-  n <- getClauseCount db
   watches <- newLitMap nVars (GrowVec.new @_ @ClauseIdx 3)
-  forM_ [0..n-1] $ \c -> do
+  liveIndices <- liveClauses db
+  forM_ liveIndices $ \c -> do
     clause <- borrowClause db c
     when (VUM.length clause >= 2) $ do
       lit1 <- VUM.unsafeRead clause 0
@@ -95,43 +132,43 @@ modifyAndReadPrimVar ref f = do
   return newVal
 
 type ClauseIdx = Int
-type Clause = VU.Vector Lit
 type Level = Int
 
 noClause :: ClauseIdx
 noClause = -1
 
 cdcl :: Int -> [[Int]] -> Maybe [Int]
-cdcl nVars formula = runST $ cdclCore nVars formula False (const $ return ())
+cdcl nVars formula = runST $ cdclCore nVars formula False (const $ return ()) 2000 300
 
 cdclRup :: Int -> [[Int]] -> ([[Int]], Maybe [Int])
 cdclRup nVars formula = runST $ do
   rupCollector <- newSTRef []
   let emitRup clause = modifySTRef' rupCollector (clause:)
-  model <- cdclCore nVars formula True emitRup
+  model <- cdclCore nVars formula True emitRup 5 10
   rup <- readSTRef rupCollector
   return (reverse rup, model)
 
 {-# INLINE cdclCore #-}
-cdclCore :: Int -> [[Int]] -> Bool -> ([Int] -> ST s ()) -> ST s (Maybe [Int])
-cdclCore nVars formula debug emitRup
+cdclCore :: Int -> [[Int]] -> Bool -> ([Int] -> ST s ()) -> Int -> Int -> ST s (Maybe [Int])
+cdclCore nVars formula debug emitRup firstPrune pruneRaise
   | any null formula = emitRup [] >> return Nothing
   | otherwise = do
       db <- buildClauseDb (map (map fromDimacs) formula)
       watches <- buildWatches nVars db
-      nClauses <- getClauseCount db
       -- variable -> -1, 0, 1.
       assignment <- newVarMap nVars 0
       varLevel <- newVarMap nVars 0
       varReason <- newVarMap nVars 0
-      (queue :: GrowVec.GrowVec s (Lit, ClauseIdx)) <- GrowVec.new nClauses
+      (queue :: GrowVec.GrowVec s (Lit, ClauseIdx)) <- GrowVec.new nVars
       (trail :: GrowVec.GrowVec s Lit) <- GrowVec.new nVars
       (stack :: GrowVec.GrowVec s Int) <- GrowVec.new 10
       activity <- newVarMap nVars 0.0
       incRef :: PrimVar s Double <- newPrimVar 1
       restartBudgetRef <- newPrimVar (100::Int)
       restartsRef <- newPrimVar (0::Int)
-      phases <- newVarMap nVars (1::Int)
+      phases <- newVarMap nVars (-1::Int)
+      pruneIntervalRef <- newPrimVar firstPrune
+      nextPruneAtRef <- newPrimVar firstPrune
 
       let
         literalValue :: Lit -> ST s Int
@@ -167,7 +204,7 @@ cdclCore nVars formula debug emitRup
                                  else return $ Just idx
               loop 2
             visitClause :: ClauseIdx -> ST s Bool
-            visitClause c =  do
+            visitClause c = do
               clause <- borrowClause db c
               first <- VUM.read clause 0
               when (first == p) $ VUM.swap clause 0 1
@@ -196,8 +233,8 @@ cdclCore nVars formula debug emitRup
             walk c = do
               conflict <- readPrimVar conflictRef
               if conflict == noClause
-                 then visitClause c
-                 else return True
+                then visitClause c
+                else return True
 
           GrowVec.filterM walk (watches `atLit` p)
           readPrimVar conflictRef
@@ -218,18 +255,20 @@ cdclCore nVars formula debug emitRup
             countVal <- readPrimVar counter
             assert ("level must match" ++ show level ++ ":" ++ show countVal) (level == countVal)
             when (reason /= noClause) $ do
-              clause <- borrowClause db reason
-              firstLit <- VUM.read clause 0
-              assert "trail reason must be first literal" (firstLit == lit)
-              VUM.forM_ clause $ \l -> do
-                val <- literalValue l
-                assert "must be false" (l == lit || val == -1)
+              deleted <- isClauseDeleted db reason
+              unless deleted $ do
+                clause <- borrowClause db reason
+                firstLit <- VUM.read clause 0
+                assert "trail reason must be first literal" (firstLit == lit)
+                VUM.forM_ clause $ \l -> do
+                  val <- literalValue l
+                  assert "must be false" (l == lit || val == -1)
 
         checkWatchesInvariant :: ST s ()
         checkWatchesInvariant = do
-          n <- getClauseCount db
+          liveIndices <- liveClauses db
           size2ClauseCountRef <- newPrimVar (0::Int)
-          forM_ [0..n-1] $ \c -> do
+          forM_ liveIndices $ \c -> do
             clause <- borrowClause db c
             when (VUM.length clause >= 2) $ do
               modifyPrimVar size2ClauseCountRef (+1)
@@ -244,7 +283,11 @@ cdclCore nVars formula debug emitRup
               assert "if a watched literal is false, the other watched literal is true." $
                   (lit1Val /= -1 || lit2Val == 1) &&
                   (lit2Val /= -1 || lit1Val == 1)
-
+          forLitsM_ watches $ \watch -> do
+            GrowVec.forM_ watch $ \c ->
+              do
+                deleted <- isClauseDeleted db c
+                assert "Deleted clause can not be referenced in watchlist" $ not deleted
           let step s w = (s+) <$> GrowVec.height w
           size2ClauseCount <- readPrimVar size2ClauseCountRef
           watchedCount <- foldLitsM' step 0 watches
@@ -320,11 +363,13 @@ cdclCore nVars formula debug emitRup
           modifyPrimVar incRef (/0.95)
           trailHeight <- GrowVec.height trail
           workingClause <- S.toDescList <$> (loop (trailHeight - 1) =<< annotate clause)
-          let learned = map snd $ takeWhile ((/=0) . fst) workingClause
+          let noLevelZero = takeWhile ((/=0) . fst) workingClause
+              lbd = S.size $ S.fromList $ map fst noLevelZero
+              learned = map snd noLevelZero
           emitRup $ map toDimacs learned
           return $ case workingClause of
-                     (_, _):(l2, _):_ -> (l2, learned)
-                     _ -> (0, learned)
+                     (_, _):(l2, _):_ -> (l2, learned, lbd)
+                     _ -> (0, learned, lbd)
 
         search = do
           conflict <- propagate
@@ -338,9 +383,9 @@ cdclCore nVars formula debug emitRup
                    emitRup []
                    return Nothing
                  else do
-                  (backjump, learned) <- analysis conflict
+                  (backjump, learned, lbd) <- analysis conflict
                   undoTo backjump
-                  learnedClauseIdx <- addClause db learned
+                  learnedClauseIdx <- addLearnedClause db learned lbd
                   case learned of
                     a:b:_ -> do
                       GrowVec.push (watches `atLit` a) learnedClauseIdx
@@ -350,10 +395,7 @@ cdclCore nVars formula debug emitRup
                   search
             else do
               budget <- readPrimVar restartBudgetRef
-              when (budget <= 0) $ do
-                restarts <- modifyAndReadPrimVar restartsRef (1+)
-                writePrimVar restartBudgetRef (100 * lubyAt restarts)
-                undoTo 0
+              when (budget <= 0) restart
               when debug checkWatchesInvariant
               nextBranch <- chooseNextBranch
               case nextBranch of
@@ -367,6 +409,24 @@ cdclCore nVars formula debug emitRup
                   GrowVec.push queue (withSign v phase, noClause)
                   search
 
+        restart = do
+          restarts <- modifyAndReadPrimVar restartsRef (1+)
+          writePrimVar restartBudgetRef (100 * lubyAt restarts)
+          undoTo 0
+          count <- learnedClauseCount db
+          threshold <- readPrimVar nextPruneAtRef
+          when (count > threshold) pruneLearned
+
+        pruneLearned = do
+          interval <- modifyAndReadPrimVar pruneIntervalRef (+pruneRaise)
+          modifyPrimVar nextPruneAtRef (+interval)
+          learned <- learnedClauseInfo db
+          let atRisk = filter (\(_, score, len) -> score > 2 && len > 2) learned
+              remove = take (length atRisk `div` 2) $ sortOn (\(_, score, _) -> Down score) atRisk
+          forM_ remove $ \(i, _, _) -> deleteClause db i
+          forLitsM_ watches $ \watch -> do
+            GrowVec.filterM (fmap not . isClauseDeleted db) watch
+
         chooseNextBranch = {-# SCC "chooseNextBranch" #-}
           let folder best@(_, maxVal) v elemVal = do
                 assignmentVal <- readVarMap assignment v
@@ -376,7 +436,8 @@ cdclCore nVars formula debug emitRup
                   return (Just v, elemVal)
           in fst <$> ifoldVarsM' folder (Nothing, -1.0) activity
 
-      forM_ [0..nClauses-1] $ \c -> do
+      liveIndices <- liveClauses db
+      forM_ liveIndices $ \c -> do
         clause <- borrowClause db c
         when (VUM.length clause == 1) $ do
           firstLit <- VUM.unsafeRead clause 0
@@ -385,12 +446,10 @@ cdclCore nVars formula debug emitRup
       search
 
 resolve :: (Level, Lit) -> S.Set (Level, Lit) -> S.Set (Level, Lit) -> S.Set (Level, Lit)
-resolve on@(level, lit) working with
-  | not ((S.member on with && S.member on' working) || (S.member on' with && S.member on working)) = error $ show ("can't resolve", on, S.toList working, S.toList with)
-  | otherwise = S.delete on $ S.delete on' $ S.union working with
+resolve on@(level, lit) working with = S.delete on $ S.delete on' $ S.union working with
   where on' = (level, neg lit)
 
-assert :: (Show a, Monad m) => a -> Bool -> m ()
+assert :: (HasCallStack, Show a, Monad m) => a -> Bool -> m ()
 assert reason cond = unless cond (error $ show reason)
 
 inspectionTestResult :: Result
@@ -409,4 +468,5 @@ inspectionTestResult = $(inspectTest $ mkObligation 'cdcl (NoUseOf
   , 'GrowVec.truncate
   , 'GrowVec.swap
   , 'GrowVec.borrow
+  , 'GrowVec.write
   ]))

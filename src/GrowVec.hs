@@ -3,7 +3,7 @@
 module GrowVec (
   new, push, pop, height, clear, toList, read, fromVec,
   slice, forM_, foldM', replicate, modify, filterM, fromList,
-  truncate, swap, borrow,
+  truncate, swap, borrow, write,
   GrowVec
 ) where
 
@@ -160,6 +160,12 @@ swap :: (PrimMonad m, VUM.Unbox a) => GrowVec (PrimState m) a -> Int -> Int -> m
 swap stack a b = do
   live <- borrow stack
   VUM.swap live a b
+
+{-# INLINE write #-}
+write :: (PrimMonad m, VUM.Unbox a) => GrowVec (PrimState m) a -> Int -> a -> m ()
+write stack idx val = do
+  live <- borrow stack
+  VUM.write live idx val
 
 {-# NOINLINE reportError #-}
 reportError :: String -> a

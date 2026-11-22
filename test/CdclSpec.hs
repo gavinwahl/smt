@@ -5,7 +5,6 @@ import Test.QuickCheck
 import Control.Monad
 import Data.Maybe
 import qualified Data.IntSet as IS
-import Data.List
 import qualified Test.Inspection as TI
 import qualified Data.Set as S
 
@@ -40,9 +39,7 @@ spec = describe "CDCL" $ do
 
   it "worked example" $ do
     let cnf = [[-10,11], [-1,-11,12], [-11,13], [-12,-13], [10,11]]
-    let cdcl = Cdcl.cdcl 13 cnf
-        dpll = Dpll.dpll 13 cnf
-    fmap sort cdcl `shouldBe` fmap sort dpll
+    isValidModel cnf (fromJust $ Cdcl.cdcl 13 cnf) `shouldBe` True
 
   it "arbitrary 3sat" $ checkCoverage $ forAll arbitraryThreeSat $
     \(nVars, cnf) -> do
