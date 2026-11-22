@@ -3,7 +3,7 @@
 module GrowVec (
   new, push, pop, height, clear, toList, read, fromVec,
   slice, forM_, foldM', replicate, modify, filterM, fromList,
-  truncate,
+  truncate, swap, borrow,
   GrowVec
 ) where
 
@@ -17,8 +17,8 @@ import qualified Data.Vector.Unboxed.Mutable as VUM
 
 
 data GrowVec s a = GrowVec
-  { items :: MutVar s (VUM.MVector s a)
-  , size :: PrimVar s Int
+  { items :: !(MutVar s (VUM.MVector s a))
+  , size :: !(PrimVar s Int)
   }
 
 {-# INLINEABLE new #-}
@@ -72,12 +72,12 @@ clear stack = writePrimVar (size stack) 0
 {-# INLINE toList #-}
 toList :: PrimMonad m => VUM.Unbox a => GrowVec (PrimState m) a -> m [a]
 toList stack = do
-  VUM.foldr (:) [] =<< contents stack
+  VUM.foldr (:) [] =<< borrow stack
 
 {-# INLINE read #-}
 read :: (PrimMonad m, VUM.Unbox a) => GrowVec (PrimState m) a -> Int -> m a
 read stack idx = do
-  live <- contents stack
+  live <- borrow stack
   VUM.read live idx
 
 {-# INLINE fromVec #-}
@@ -90,19 +90,19 @@ fromVec vec = do
 {-# INLINE slice #-}
 slice :: (PrimMonad m, VUM.Unbox a) => Int -> Int -> GrowVec (PrimState m) a -> m (VUM.MVector (PrimState m) a)
 slice start length stack = do
-  live <- contents stack
+  live <- borrow stack
   return $ VUM.slice start length live
 
 {-# INLINE forM_ #-}
 forM_ :: (PrimMonad m, VUM.Unbox a) => GrowVec (PrimState m) a -> (a -> m b) -> m ()
 forM_ stack f = do
-  live <- contents stack
+  live <- borrow stack
   VUM.forM_ live f
 
 {-# INLINE foldM' #-}
 foldM' :: (PrimMonad m, VUM.Unbox a) => (b -> a -> m b) -> b -> GrowVec (PrimState m) a -> m b
 foldM' f b stack = do
-  VUM.foldM' f b =<< contents stack
+  VUM.foldM' f b =<< borrow stack
 
 {-# INLINE replicate #-}
 replicate :: (PrimMonad m, VUM.Unbox a) => Int -> a -> m (GrowVec (PrimState m) a)
@@ -114,14 +114,14 @@ replicate n x = do
 {-# INLINE modify #-}
 modify :: (PrimMonad m, VUM.Unbox a) => GrowVec (PrimState m) a -> (a -> a) -> Int -> m ()
 modify stack f idx = do
-  live <- contents stack
+  live <- borrow stack
   VUM.modify live f idx
 
 -- | In-place filter.
 {-# INLINE filterM #-}
 filterM :: (PrimMonad m, VUM.Unbox a) => (a -> m Bool) -> GrowVec (PrimState m) a -> m ()
 filterM f stack = do
-    live <- contents stack
+    live <- borrow stack
     let step wp val = do
           satisfied <- f val
           if satisfied
@@ -141,12 +141,12 @@ fromList xs = do
   size <- newPrimVar $ VUM.length vec
   return $ GrowVec { items, size }
 
-{-# INLINE contents #-}
-contents :: (PrimMonad m, VUM.Unbox a) => GrowVec (PrimState m) a -> m (VUM.MVector (PrimState m) a)
-contents stack = do
+{-# INLINE borrow #-}
+borrow :: (PrimMonad m, VUM.Unbox a) => GrowVec (PrimState m) a -> m (VUM.MVector (PrimState m) a)
+borrow stack = do
   vec <- readMutVar $ items stack
   sz <- readPrimVar $ size stack
-  return $ VUM.slice 0 sz vec
+  return $ VUM.unsafeSlice 0 sz vec
 
 {-# INLINE truncate #-}
 truncate :: PrimMonad m => GrowVec (PrimState m) a -> Int -> m ()
@@ -154,6 +154,12 @@ truncate stack newSize = do
   sz <- readPrimVar (size stack)
   when (newSize > sz) $ reportError "truncate cannot grow a GrowVec"
   writePrimVar (size stack) newSize
+
+{-# INLINE swap #-}
+swap :: (PrimMonad m, VUM.Unbox a) => GrowVec (PrimState m) a -> Int -> Int -> m ()
+swap stack a b = do
+  live <- borrow stack
+  VUM.swap live a b
 
 {-# NOINLINE reportError #-}
 reportError :: String -> a

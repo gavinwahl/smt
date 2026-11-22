@@ -8,6 +8,7 @@ import Data.STRef
 import Control.Monad
 import Data.Primitive.PrimVar
 import Control.Monad.Primitive
+import qualified Data.Vector.Unboxed.Mutable as VUM
 import qualified Data.Set as S
 import Test.Inspection
 
@@ -17,8 +18,8 @@ import qualified GrowVec
 import Lits
 
 data ClauseDB s = ClauseDB
-  { literals :: GrowVec.GrowVec s Lit
-  , starts :: GrowVec.GrowVec s Int
+  { literals :: !(GrowVec.GrowVec s Lit)
+  , starts :: !(GrowVec.GrowVec s Int)
   }
 
 buildClauseDb :: (PrimMonad m) => [[Lit]] -> m (ClauseDB (PrimState m))
@@ -27,8 +28,7 @@ buildClauseDb formula = do
     starts <- GrowVec.fromVec $ VU.fromList startList
     return ClauseDB { .. }
   where
-    -- The counters count each occurrence, so a repeated literal would be
-    -- counted twice.
+    -- Remove repeated literals because the watched literals must be different.
     clauseVecs = map (VU.fromList . nub) formula
     literalVec = VU.concat clauseVecs
     startList = scanl (\x c -> x + VU.length c) 0 clauseVecs
@@ -37,19 +37,21 @@ buildClauseDb formula = do
 getClauseCount :: (PrimMonad m) => ClauseDB (PrimState m) -> m Int
 getClauseCount db = subtract 1 <$> GrowVec.height (starts db)
 
-{-# INLINE clauseAt #-}
-clauseAt :: (PrimMonad m) => ClauseDB (PrimState m) -> Int -> m Clause
-clauseAt db idx = do
-  start <- GrowVec.read (starts db) idx
-  end <- GrowVec.read (starts db) (idx + 1)
-  VU.unsafeFreeze =<< GrowVec.slice start (end - start) (literals db)
+clauseDbToList :: (PrimMonad m) => ClauseDB (PrimState m) -> m [[Lit]]
+clauseDbToList db = do
+  n <- getClauseCount db
+  forM [0..n-1] $ \c -> do
+    clause <- borrowClause db c
+    VUM.foldr' (:) [] clause
 
-{-# INLINE clauseSize #-}
-clauseSize :: (PrimMonad m) => ClauseDB (PrimState m) -> Int -> m Int
-clauseSize db idx = do
-  start <- GrowVec.read (starts db) idx
-  end <- GrowVec.read (starts db) (idx + 1)
-  return $ end - start
+-- may not be retained across addClause
+{-# INLINE borrowClause #-}
+borrowClause :: (PrimMonad m) => ClauseDB (PrimState m) -> Int -> m (VUM.MVector (PrimState m) Lit)
+borrowClause db idx = do
+  starts <- GrowVec.borrow (starts db)
+  start <- VUM.read starts idx
+  end <- VUM.read starts (idx + 1)
+  GrowVec.slice start (end - start) (literals db)
 
 addClause :: (PrimMonad m) => ClauseDB (PrimState m) -> [Lit] -> m Int
 addClause db@ClauseDB { literals, starts } clause = do
@@ -59,15 +61,18 @@ addClause db@ClauseDB { literals, starts } clause = do
   GrowVec.push starts (end + length clause)
   return count
 
-buildOccurrences :: (PrimMonad m) => Int -> ClauseDB (PrimState m) -> m (LitMap (GrowVec.GrowVec (PrimState m) Int))
-buildOccurrences nVars db = do
+buildWatches :: (PrimMonad m) => Int -> ClauseDB (PrimState m) -> m (LitMap (GrowVec.GrowVec (PrimState m) ClauseIdx))
+buildWatches nVars db = do
   n <- getClauseCount db
-  occurrences <- newLitMap nVars (GrowVec.new @_ @Int 3)
+  watches <- newLitMap nVars (GrowVec.new @_ @ClauseIdx 3)
   forM_ [0..n-1] $ \c -> do
-    clause <- clauseAt db c
-    VU.forM_ clause $ \lit -> do
-      GrowVec.push (occurrences `atLit` lit) c
-  return occurrences
+    clause <- borrowClause db c
+    when (VUM.length clause >= 2) $ do
+      lit1 <- VUM.unsafeRead clause 0
+      lit2 <- VUM.unsafeRead clause 1
+      GrowVec.push (watches `atLit` lit1) c
+      GrowVec.push (watches `atLit` lit2) c
+  return watches
 
 type ClauseIdx = Int
 type Clause = VU.Vector Lit
@@ -84,23 +89,20 @@ cdclRup nVars formula = runST $ do
   rup <- readSTRef rupCollector
   return (reverse rup, model)
 
-
 {-# INLINE cdclCore #-}
 cdclCore :: Int -> [[Int]] -> Bool -> ([Int] -> ST s ()) -> ST s (Maybe [Int])
 cdclCore nVars formula debug emitRup
   | any null formula = emitRup [] >> return Nothing
   | otherwise = do
       db <- buildClauseDb (map (map fromDimacs) formula)
-      (occurrences :: LitMap (GrowVec.GrowVec s Int)) <- buildOccurrences nVars db
+      watches <- buildWatches nVars db
       nClauses <- getClauseCount db
       -- variable -> -1, 0, 1.
       assignment <- newVarMap nVars 0
-      trueCount <- GrowVec.replicate nClauses (0::Int)
-      falseCount <- GrowVec.replicate nClauses (0::Int)
       varLevel <- newVarMap nVars 0
       varReason <- newVarMap nVars 0
       (queue :: GrowVec.GrowVec s (Lit, ClauseIdx)) <- GrowVec.new nClauses
-      currentLevel <- newPrimVar (0::Int)
+      currentLevelRef <- newPrimVar (0::Int)
       (trail :: GrowVec.GrowVec s Lit) <- GrowVec.new nVars
       (stack :: GrowVec.GrowVec s Int) <- GrowVec.new 10
       activity <- newVarMap nVars 0.0
@@ -114,50 +116,71 @@ cdclCore nVars formula debug emitRup
         {-# INLINE literalValue #-}
 
         assign :: Lit -> ClauseIdx -> ST s ClauseIdx
-        assign lit reason = {-# SCC "assign" #-} do
+        assign lit reason = do
           value <- literalValue lit
           case value of
             1 -> return (-1)  -- already true
             -1 -> return reason -- already false, conflict
             _ -> do
-                  writeVarMap assignment (var lit) $ sign lit
-                  readPrimVar currentLevel >>= writeVarMap varLevel (var lit)
-                  writeVarMap varReason (var lit) reason
-                  GrowVec.push trail lit
-                  GrowVec.forM_ (occurrences `atLit` lit) $ \c -> do
-                    GrowVec.modify trueCount (+1) c
-                  -- visit every clause even after a conflict, because
-                  -- unassign will decrement them all
-                  GrowVec.foldM' (\ok c -> (\r -> if ok == -1 then r else ok) <$> falsify c)  (-1) (occurrences `atLit` neg lit)
+                writeVarMap assignment (var lit) $ sign lit
+                readPrimVar currentLevelRef >>= writeVarMap varLevel (var lit)
+                writeVarMap varReason (var lit) reason
+                GrowVec.push trail lit
+                falsifyWatches (neg lit)
 
-        falsify :: ClauseIdx -> ST s ClauseIdx
-        falsify c = do
-          GrowVec.modify falseCount (+1) c
-          false <- GrowVec.read falseCount c
-          true <- GrowVec.read trueCount c
-          size <- clauseSize db c
-          if true > 0 || false < size - 1 then return (-1)
-          else if false == size then return c
-          else queueUnassigned c >> return (-1)
+        falsifyWatches :: Lit -> ST s ClauseIdx
+        falsifyWatches p = {-# SCC falsifyWatches #-} do
+          conflictRef <- newPrimVar (-1)
+          let
+            findReplacement clause = do
+              let loop idx | idx == VUM.length clause = return Nothing
+                           | otherwise = do
+                               litVal <- literalValue =<< VUM.read clause idx
+                               if litVal == -1
+                                 then loop $ idx + 1
+                                 else return $ Just idx
+              loop 2
+            visitClause :: ClauseIdx -> ST s Bool
+            visitClause c =  do
+              clause <- borrowClause db c
+              first <- VUM.read clause 0
+              when (first == p) $ VUM.swap clause 0 1
+              otherLit <- VUM.read clause 0
+              otherVal <- literalValue otherLit
+              if otherVal == 1
+                then
+                  return True
+                else
+                  do
+                    replacement <- findReplacement clause
+                    case replacement of
+                      Just i -> do
+                        newWatch <- VUM.read clause i
+                        GrowVec.push (watches `atLit` newWatch) c
+                        VUM.swap clause i 1
+                        return False
+                      Nothing | otherVal == 0 -> do
+                        GrowVec.push queue (otherLit, c)
+                        return True
+                      Nothing | otherVal == -1 -> do
+                        writePrimVar conflictRef c
+                        return True
+                      _ -> assert "unknown assignment?" False >> return False
+            walk :: ClauseIdx -> ST s Bool
+            walk c = do
+              conflict <- readPrimVar conflictRef
+              if conflict == -1
+                 then visitClause c
+                 else return True
 
-        queueUnassigned :: ClauseIdx -> ST s ()
-        queueUnassigned c = do
-          clause <- clauseAt db c
-          let go :: Int -> ST s Lit
-              go i
-                | i == VU.length clause = error "a unit clause must have exactly one unassigned literal"
-                | otherwise = do
-                    let lit = VU.unsafeIndex clause i
-                    val <- literalValue lit
-                    if val == 0 then return lit else go (i + 1)
-          unassigned <- go 0
-          GrowVec.push queue (unassigned, c)
+          GrowVec.filterM walk (watches `atLit` p)
+          readPrimVar conflictRef
 
         checkReasonInvariant :: ClauseIdx -> ST s ()
         checkReasonInvariant c = do
           when (c /= -1) $ do
-            clause <- clauseAt db c
-            VU.forM_ clause $ \lit -> do
+            clause <- borrowClause db c
+            VUM.forM_ clause $ \lit -> do
               val <- literalValue lit
               assert "falsified clause must have all false literals" (val == -1)
           t <- GrowVec.toList trail
@@ -169,11 +192,37 @@ cdclCore nVars formula debug emitRup
             countVal <- readPrimVar counter
             assert ("level must match" ++ show level ++ ":" ++ show countVal) (level == countVal)
             when (reason /= -1) $ do
-              clause <- clauseAt db reason
-              assert "must have reason" (VU.elem lit clause)
-              VU.forM_ clause $ \l -> do
+              clause <- borrowClause db reason
+              firstLit <- VUM.read clause 0
+              assert "trail reason must be first literal" (firstLit == lit)
+              VUM.forM_ clause $ \l -> do
                 val <- literalValue l
                 assert "must be false" (l == lit || val == -1)
+
+        checkWatchesInvariant :: ST s ()
+        checkWatchesInvariant = do
+          n <- getClauseCount db
+          size2ClauseCountRef <- newPrimVar (0::Int)
+          forM_ [0..n-1] $ \c -> do
+            clause <- borrowClause db c
+            when (VUM.length clause >= 2) $ do
+              modifyPrimVar size2ClauseCountRef (+1)
+              lit1 <- VUM.read clause 0
+              lit2 <- VUM.read clause 1
+              lit1Val <- literalValue lit1
+              lit2Val <- literalValue lit2
+              lit1Watches <- GrowVec.toList (watches `atLit` lit1)
+              lit2Watches <- GrowVec.toList (watches `atLit` lit2)
+              assert "first literal must be watched" (c `elem` lit1Watches)
+              assert "second literal must be watched" (c `elem` lit2Watches)
+              assert "if a watched literal is false, the other watched literal is true." $
+                  (lit1Val /= -1 || lit2Val == 1) &&
+                  (lit2Val /= -1 || lit1Val == 1)
+
+          let step s w = (s+) <$> GrowVec.height w
+          size2ClauseCount <- readPrimVar size2ClauseCountRef
+          watchedCount <- foldLitsM' step 0 watches
+          assert "total two watchers per non-unit clause" $ size2ClauseCount * 2 == watchedCount
 
         propagate = {-# SCC "propagate" #-} do
           pending <- GrowVec.pop queue
@@ -195,14 +244,10 @@ cdclCore nVars formula debug emitRup
             GrowVec.read trail n >>= unassign
           GrowVec.truncate trail mark
           GrowVec.truncate stack toLevel
-          writePrimVar currentLevel toLevel
+          writePrimVar currentLevelRef toLevel
 
         unassign lit = do
           writeVarMap assignment (var lit) 0
-          GrowVec.forM_ (occurrences `atLit` lit) $ \clausIdx -> do
-            GrowVec.modify trueCount (subtract 1) clausIdx
-          GrowVec.forM_ (occurrences `atLit` neg lit) $ \clausIdx -> do
-            GrowVec.modify falseCount (subtract 1) clausIdx
 
         touchLit l = do
           inc <- readPrimVar incRef
@@ -214,86 +259,81 @@ cdclCore nVars formula debug emitRup
              forM_ (allVars nVars) $ modifyVarMap activity (/1e100)
 
         analysis c = {-# SCC analysis #-} do
-          let loop :: Int -> S.Set Lit -> ST s (S.Set Lit)
+          currentLevel <- readPrimVar currentLevelRef
+
+          let annotate = VUM.foldM' annotateLitLevel S.empty
+              annotateLitLevel set lit = do
+                level <- readVarMap varLevel (var lit)
+                return $ S.insert (level, lit) set
+              is1UIP workingClause =
+                case S.toDescList workingClause of
+                  [_] -> True
+                  (l1, _):(l2, _):_ -> l2 < l1
+                  _ -> False
+              loop :: Int -> S.Set (Level, Lit) -> ST s (S.Set (Level, Lit))
               loop n workingClause
                   | n < 0 = error "ran off the trail"
+                  | is1UIP workingClause = return workingClause
                   | otherwise = do
-                      done <- is1UIP workingClause
-                      if done
-                       then return workingClause
-                       else do
-                         lit <- GrowVec.read trail n
-                         if S.member (neg lit) workingClause
-                            then do
-                              reason <- readVarMap varReason (var lit)
-                              assert "got decision variable in analysis" $ reason /= -1
-                              clause <- clauseAt db reason
-                              touchLit lit
-                              loop (n - 1) $ resolve lit workingClause clause
-                            else
-                              loop (n - 1) workingClause
+                     lit <- GrowVec.read trail n
+                     if S.member (currentLevel, neg lit) workingClause
+                        then do
+                          reason <- readVarMap varReason (var lit)
+                          assert "got decision variable in analysis" $ reason /= -1
+                          touchLit lit
+                          clause <- borrowClause db reason
+                          annotatedClause <- annotate clause
+                          loop (n - 1) $ resolve (currentLevel, lit) workingClause annotatedClause
+                        else
+                          loop (n - 1) workingClause
 
-          stackHeight <- GrowVec.height trail
-          clause <- clauseAt db c
-          VU.forM_ clause touchLit
+          clause <- borrowClause db c
+          VUM.forM_ clause touchLit
           modifyPrimVar incRef (/0.95)
-          learned <- loop (stackHeight - 1) $ clauseToSet clause
-          filtered <- filterM (fmap (/= 0) . readVarMap varLevel . var) $ S.toList learned
-          emitRup $ map toDimacs filtered
-          return filtered
-
-        backjumpLevel clause = do
-          level <- readPrimVar currentLevel
-          levels <- mapM (readVarMap varLevel . var) clause
-          return $ maximum $ 0:filter (/=level) levels
-
-        is1UIP clause = {-# SCC is1UIP #-} do
-          let folder level acc lit
-                | acc == 2 = return 2
-                | otherwise = do
-                    litLevel <- readVarMap varLevel (var lit)
-                    return $ if level == litLevel then acc + 1 else acc
-          level <- readPrimVar currentLevel
-          count <- foldM (folder level) (0::Int) (S.toList clause)
-          return $ count == 1
+          trailHeight <- GrowVec.height trail
+          workingClause <- S.toDescList <$> (loop (trailHeight - 1) =<< annotate clause)
+          let learned = map snd $ takeWhile ((/=0) . fst) workingClause
+          emitRup $ map toDimacs learned
+          return $ case workingClause of
+                     (_, _):(l2, _):_ -> (l2, learned)
+                     _ -> (0, learned)
 
         search = do
           c <- propagate
           when debug $ checkReasonInvariant c
           if c /= -1
              then do
-               level <- readPrimVar currentLevel
+               level <- readPrimVar currentLevelRef
                if level == 0
                  then do
                    emitRup []
                    return Nothing
                 else do
-                  learned <- analysis c
-                  backjump <- backjumpLevel learned
+                  (backjump, learned) <- analysis c
                   undoTo backjump
                   learnedClauseIdx <- addClause db learned
-                  GrowVec.push trueCount 0
-                  GrowVec.push falseCount $ length learned - 1
-                  forM_ learned $ \lit -> do
-                    litLevel <- readVarMap varLevel (var lit)
-                    GrowVec.push (occurrences `atLit` lit) learnedClauseIdx
-                    when (level == litLevel) $ do
-                      GrowVec.push queue (lit, learnedClauseIdx)
+                  case learned of
+                    a:b:_ -> do
+                      GrowVec.push (watches `atLit` a) learnedClauseIdx
+                      GrowVec.push (watches `atLit` b) learnedClauseIdx
+                    _ -> return ()
+                  GrowVec.push queue (head learned, learnedClauseIdx)
                   search
              else do
+              when debug checkWatchesInvariant
               nextBranch <- chooseNextBranch
               case nextBranch of
                 Nothing -> do
                   satisfying <- GrowVec.toList trail
                   return $ Just $ map toDimacs satisfying
                 Just v -> do
-                  modifyPrimVar currentLevel (+1)
+                  modifyPrimVar currentLevelRef (+1)
                   mark <- GrowVec.height trail
                   GrowVec.push stack mark
                   GrowVec.push queue (positive v, -1)
                   search
 
-        chooseNextBranch =
+        chooseNextBranch = {-# SCC "chooseNextBranch" #-}
           let folder best@(_, maxVal) v elemVal = do
                 assignmentVal <- readVarMap assignment v
                 if assignmentVal /= 0 || maxVal >= elemVal
@@ -303,22 +343,21 @@ cdclCore nVars formula debug emitRup
           in fst <$> ifoldVarsM' folder (Nothing, -1.0) activity
 
       forM_ [0..nClauses-1] $ \c -> do
-        clause <- clauseAt db c
-        when (VU.length clause == 1) $ do
-          GrowVec.push queue (VU.unsafeIndex clause 0, c)
+        clause <- borrowClause db c
+        when (VUM.length clause == 1) $ do
+          firstLit <- VUM.unsafeRead clause 0
+          GrowVec.push queue (firstLit, c)
 
       search
 
-resolve :: Lit -> S.Set Lit -> Clause -> S.Set Lit
-resolve on working with
-  | not ((VU.elem (neg on) with && S.member on working) || (VU.elem on with && S.member (neg on) working)) = error $ show ("can't resolve", on, S.toList working, VU.toList with)
-  | otherwise = S.filter (\x -> x /= on && x /= neg on) $ S.union working $ clauseToSet with
+resolve :: (Level, Lit) -> S.Set (Level, Lit) -> S.Set (Level, Lit) -> S.Set (Level, Lit)
+resolve on@(level, lit) working with
+  | not ((S.member on with && S.member on' working) || (S.member on' with && S.member on working)) = error $ show ("can't resolve", on, S.toList working, S.toList with)
+  | otherwise = S.delete on $ S.delete on' $ S.union working with
+  where on' = (level, neg lit)
 
-assert :: Monad m => String -> Bool -> m ()
-assert reason cond = unless cond (error reason)
-
-clauseToSet :: Clause -> S.Set Lit
-clauseToSet = VU.foldl' (flip S.insert) S.empty
+assert :: (Show a, Monad m) => a -> Bool -> m ()
+assert reason cond = unless cond (error $ show reason)
 
 inspectionTestResult :: Result
 inspectionTestResult = $(inspectTest $ mkObligation 'cdcl (NoUseOf
@@ -333,4 +372,7 @@ inspectionTestResult = $(inspectTest $ mkObligation 'cdcl (NoUseOf
   , 'GrowVec.foldM'
   , 'GrowVec.filterM
   , 'GrowVec.slice
+  , 'GrowVec.truncate
+  , 'GrowVec.swap
+  , 'GrowVec.borrow
   ]))
