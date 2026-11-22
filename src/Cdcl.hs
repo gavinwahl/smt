@@ -160,6 +160,7 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise
       varLevel <- newVarMap nVars 0
       varReason <- newVarMap nVars 0
       (queue :: GrowVec.GrowVec s (Lit, ClauseIdx)) <- GrowVec.new nVars
+      (queueHeadRef :: PrimVar s Int) <- newPrimVar (0::Int)
       (trail :: GrowVec.GrowVec s Lit) <- GrowVec.new nVars
       (stack :: GrowVec.GrowVec s Int) <- GrowVec.new 10
       activity <- newVarMap nVars 0.0
@@ -293,17 +294,35 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise
           watchedCount <- foldLitsM' step 0 watches
           assert "total two watchers per non-unit clause" $ size2ClauseCount * 2 == watchedCount
 
-        propagate = {-# SCC "propagate" #-} do
-          pending <- GrowVec.pop queue
+        dequeue = do
+          queueHead <- readPrimVar queueHeadRef
+          queueTail <- GrowVec.height queue
+          if queueHead < queueTail then do
+             modifyPrimVar queueHeadRef (+1)
+             val <- GrowVec.read queue queueHead
+             return $ Just val
+          else do
+            clearQueue
+            return Nothing
+
+        clearQueue = do
+          GrowVec.clear queue
+          writePrimVar queueHeadRef 0
+
+        drainQueue = do
+          pending <- dequeue
           case pending of
               Just (lit, reason) -> do
                 conflict <- assign lit reason
-                if conflict == noClause then
-                  propagate
-                else do
-                  GrowVec.clear queue
-                  return conflict
+                if conflict == noClause
+                  then drainQueue
+                  else return conflict
               Nothing -> return noClause
+
+        propagate = do
+          conflict <- drainQueue
+          unless (conflict == noClause) clearQueue
+          return conflict
 
         undoTo :: Int -> ST s ()
         undoTo toLevel = {-# SCC "undoTo" #-} do
