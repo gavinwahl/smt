@@ -98,6 +98,9 @@ type ClauseIdx = Int
 type Clause = VU.Vector Lit
 type Level = Int
 
+noClause :: ClauseIdx
+noClause = -1
+
 cdcl :: Int -> [[Int]] -> Maybe [Int]
 cdcl nVars formula = runST $ cdclCore nVars formula False (const $ return ())
 
@@ -141,7 +144,7 @@ cdclCore nVars formula debug emitRup
         assign lit reason = do
           value <- literalValue lit
           case value of
-            1 -> return (-1)  -- already true
+            1 -> return noClause  -- already true
             -1 -> return reason -- already false, conflict
             _ -> do
                 writeVarMap phases (var lit) $ sign lit
@@ -153,7 +156,7 @@ cdclCore nVars formula debug emitRup
 
         falsifyWatches :: Lit -> ST s ClauseIdx
         falsifyWatches p = {-# SCC falsifyWatches #-} do
-          conflictRef <- newPrimVar (-1)
+          conflictRef <- newPrimVar noClause
           let
             findReplacement clause = do
               let loop idx | idx == VUM.length clause = return Nothing
@@ -192,7 +195,7 @@ cdclCore nVars formula debug emitRup
             walk :: ClauseIdx -> ST s Bool
             walk c = do
               conflict <- readPrimVar conflictRef
-              if conflict == -1
+              if conflict == noClause
                  then visitClause c
                  else return True
 
@@ -200,9 +203,9 @@ cdclCore nVars formula debug emitRup
           readPrimVar conflictRef
 
         checkReasonInvariant :: ClauseIdx -> ST s ()
-        checkReasonInvariant c = do
-          when (c /= -1) $ do
-            clause <- borrowClause db c
+        checkReasonInvariant conflict = do
+          when (conflict /= noClause) $ do
+            clause <- borrowClause db conflict
             VUM.forM_ clause $ \lit -> do
               val <- literalValue lit
               assert "falsified clause must have all false literals" (val == -1)
@@ -210,11 +213,11 @@ cdclCore nVars formula debug emitRup
           counter <- newPrimVar (0::Int)
           forM_ t $ \lit -> do
             reason <- readVarMap varReason (var lit)
-            when (reason == -1) (modifyPrimVar counter (+1))
+            when (reason == noClause) (modifyPrimVar counter (+1))
             level <- readVarMap varLevel (var lit)
             countVal <- readPrimVar counter
             assert ("level must match" ++ show level ++ ":" ++ show countVal) (level == countVal)
-            when (reason /= -1) $ do
+            when (reason /= noClause) $ do
               clause <- borrowClause db reason
               firstLit <- VUM.read clause 0
               assert "trail reason must be first literal" (firstLit == lit)
@@ -250,14 +253,14 @@ cdclCore nVars formula debug emitRup
         propagate = {-# SCC "propagate" #-} do
           pending <- GrowVec.pop queue
           case pending of
-              Just (lit, clause) -> do
-                ok <- assign lit clause
-                if ok == -1 then
+              Just (lit, reason) -> do
+                conflict <- assign lit reason
+                if conflict == noClause then
                   propagate
                 else do
                   GrowVec.clear queue
-                  return ok
-              Nothing -> return (-1)
+                  return conflict
+              Nothing -> return noClause
 
         undoTo :: Int -> ST s ()
         undoTo toLevel = {-# SCC "undoTo" #-} do
@@ -304,7 +307,7 @@ cdclCore nVars formula debug emitRup
                      if S.member (currentLevel, neg lit) workingClause
                         then do
                           reason <- readVarMap varReason (var lit)
-                          assert "got decision variable in analysis" $ reason /= -1
+                          assert "got decision variable in analysis" $ reason /= noClause
                           touchLit lit
                           clause <- borrowClause db reason
                           annotatedClause <- annotate clause
@@ -324,9 +327,9 @@ cdclCore nVars formula debug emitRup
                      _ -> (0, learned)
 
         search = do
-          c <- propagate
-          when debug $ checkReasonInvariant c
-          if c /= -1
+          conflict <- propagate
+          when debug $ checkReasonInvariant conflict
+          if conflict /= noClause
              then do
                modifyPrimVar restartBudgetRef (subtract 1)
                level <- GrowVec.height stack
@@ -335,7 +338,7 @@ cdclCore nVars formula debug emitRup
                    emitRup []
                    return Nothing
                  else do
-                  (backjump, learned) <- analysis c
+                  (backjump, learned) <- analysis conflict
                   undoTo backjump
                   learnedClauseIdx <- addClause db learned
                   case learned of
@@ -361,7 +364,7 @@ cdclCore nVars formula debug emitRup
                   phase <- readVarMap phases v
                   mark <- GrowVec.height trail
                   GrowVec.push stack mark
-                  GrowVec.push queue (withSign v phase, -1)
+                  GrowVec.push queue (withSign v phase, noClause)
                   search
 
         chooseNextBranch = {-# SCC "chooseNextBranch" #-}
