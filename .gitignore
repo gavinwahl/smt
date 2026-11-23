@@ -1,1 +1,4 @@
 dist-newstyle/
+dist-prof/
+dist-ticky/
+*.prof
