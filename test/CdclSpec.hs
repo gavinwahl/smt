@@ -70,6 +70,7 @@ spec = describe "CDCL" $ do
       when (isNothing $ Dpll.dpll nVars cnf) $ last rup `shouldBe` []
 
   it "inspection test" $ do
-    case Cdcl.inspectionTestResult of
+    forM_ Cdcl.inspectionTestResult $ \result ->
+      case result of
         TI.Success _   -> pure ()
         TI.Failure err -> expectationFailure (take 1000 err)

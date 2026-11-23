@@ -1,6 +1,6 @@
 {-# LANGUAGE RecordWildCards, TemplateHaskell #-}
 {-# OPTIONS_GHC -fplugin=Test.Inspection.Plugin #-}
-module Cdcl where
+module Cdcl (cdcl, cdclRup, inspectionTestResult, resolve, clauseDbToList) where
 
 import Data.List (nub, sortOn)
 import Control.Monad.ST
@@ -20,6 +20,7 @@ import qualified Data.Vector.Unboxed as VU
 
 import qualified GrowVec
 import Lits
+
 
 data ClauseDB s = ClauseDB
   { literals :: !(GrowVec.GrowVec s Lit)
@@ -471,8 +472,8 @@ resolve on@(level, lit) working with = S.delete on $ S.delete on' $ S.union work
 assert :: (HasCallStack, Show a, Monad m) => a -> Bool -> m ()
 assert reason cond = unless cond (error $ show reason)
 
-inspectionTestResult :: Result
-inspectionTestResult = $(inspectTest $ mkObligation 'cdcl (NoUseOf
+inspectionTestResult :: [Result]
+inspectionTestResult = [$(inspectTest $ mkObligation 'cdcl (NoUseOf
   -- these must be inlined
   [ 'GrowVec.push
   , 'GrowVec.pop
@@ -488,4 +489,4 @@ inspectionTestResult = $(inspectTest $ mkObligation 'cdcl (NoUseOf
   , 'GrowVec.swap
   , 'GrowVec.borrow
   , 'GrowVec.write
-  ]))
+  ]))]
