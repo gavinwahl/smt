@@ -33,24 +33,25 @@ isValidModel clauses model = all (any (`IS.member` trueLiterals)) clauses
 spec :: Spec
 spec = describe "CDCL" $ do
   it "agrees with dpll easy" $ do
-    Cdcl.cdcl 0 [] `shouldBe` Dpll.dpll 0 []
-    Cdcl.cdcl 0 [[]] `shouldBe` Dpll.dpll 0 [[]]
-    Cdcl.cdcl 1 [[1]] `shouldBe` Dpll.dpll 1 [[1]]
+    snd (Cdcl.cdclRup 0 []) `shouldBe` Dpll.dpll 0 []
+    snd (Cdcl.cdclRup 0 [[]]) `shouldBe` Dpll.dpll 0 [[]]
+    snd (Cdcl.cdclRup 1 [[1]]) `shouldBe` Dpll.dpll 1 [[1]]
+    snd (Cdcl.cdclRup 1 [[1, 1],[-1]]) `shouldBe` Dpll.dpll 1 [[1, 1], [-1]]
 
   it "worked example" $ do
     let cnf = [[-10,11], [-1,-11,12], [-11,13], [-12,-13], [10,11]]
-    isValidModel cnf (fromJust $ Cdcl.cdcl 13 cnf) `shouldBe` True
+    isValidModel cnf (fromJust $ snd $ Cdcl.cdclRup 13 cnf) `shouldBe` True
 
   it "arbitrary 3sat" $ checkCoverage $ forAll arbitraryThreeSat $
     \(nVars, cnf) -> do
-      let dpll = Dpll.dpll nVars cnf
-      let cdcl = Cdcl.cdcl nVars cnf
+      let (rup, result) = Cdcl.cdclRup nVars cnf
 
-      cover 10 (isJust dpll) "SAT" $
-        cover 10 (isNothing dpll) "UNSAT" $
+      cover 10 (isJust result) "SAT" $
+        cover 10 (isNothing result) "UNSAT" $
         counterexample (show cnf) $ do
-          case cdcl of
-            Nothing -> dpll `shouldBe` Nothing
+          runRup cnf rup `shouldBe` Right ()
+          case result of
+            Nothing -> last rup `shouldBe` []
             Just model -> isValidModel cnf model `shouldBe` True
 
   it "resolution" $ do
@@ -63,11 +64,13 @@ spec = describe "CDCL" $ do
     resolveHelper 12 [-11, -12] [-1, -11, 12] `shouldBe` [-11, -1]
     resolveHelper 5 [5] [-5] `shouldBe` []
 
-  it "rup refutation" $ forAll arbitraryThreeSat $
+  it "cdcl and cdclRup agree" $ forAll arbitraryThreeSat $
     \(nVars, cnf) -> do
-      let (rup, _) = Cdcl.cdclRup nVars cnf
-      runRup cnf rup `shouldBe` Right ()
-      when (isNothing $ Dpll.dpll nVars cnf) $ last rup `shouldBe` []
+      let (_, rupResult) = Cdcl.cdclRup nVars cnf
+          plainResult = Cdcl.cdcl nVars cnf
+      case plainResult of
+        Nothing -> rupResult `shouldBe` Nothing
+        Just model -> isValidModel cnf model `shouldBe` True
 
   it "inspection test" $ do
     forM_ Cdcl.inspectionTestResult $ \result ->

@@ -15,6 +15,7 @@ import Test.Inspection
 import Data.Bits (countLeadingZeros, finiteBitSize, shiftL)
 import Data.Ord
 import GHC.Stack
+import Data.Maybe
 
 import qualified Data.Vector.Unboxed as VU
 
@@ -48,6 +49,18 @@ buildClauseDb formula = do
 getClauseCount :: (PrimMonad m) => ClauseDB (PrimState m) -> m Int
 getClauseCount db = subtract 1 <$> GrowVec.height (starts db)
 
+findUnitClauses :: (PrimMonad m) => ClauseDB (PrimState m) -> m [(ClauseIdx, Lit)]
+findUnitClauses db = do
+  live <- liveClauses db
+  units <- forM live $ \idx -> do
+    clause <- borrowClause db idx
+    if VUM.length clause == 1
+      then do
+        first <- VUM.read clause 0
+        return $ Just (idx, first)
+      else return Nothing
+  return $ catMaybes units
+
 clauseDbToList :: (PrimMonad m) => ClauseDB (PrimState m) -> m [[Lit]]
 clauseDbToList db = do
   n <- getClauseCount db
@@ -64,7 +77,7 @@ borrowClause db idx = do
   end <- VUM.read starts (idx + 1)
   GrowVec.slice start (end - start) (literals db)
 
-addLearnedClause :: (PrimMonad m) => ClauseDB (PrimState m) -> [Lit] -> Int -> m Int
+addLearnedClause :: (PrimMonad m) => ClauseDB (PrimState m) -> [Lit] -> Int -> m ClauseIdx
 addLearnedClause db@ClauseDB { .. } clause lbd = do
   forM_ clause $ GrowVec.push literals
   count <- getClauseCount db
@@ -89,8 +102,8 @@ isClauseDeleted db i = do
 
 liveClauses :: (PrimMonad m) => ClauseDB (PrimState m) -> m [ClauseIdx]
 liveClauses db = do
-    count <- getClauseCount db
-    filterM (fmap not . isClauseDeleted db) [0..count-1]
+  count <- getClauseCount db
+  filterM (fmap not . isClauseDeleted db) [0..count-1]
 
 learnedClauseInfo :: (PrimMonad m) => ClauseDB (PrimState m) -> m [(ClauseIdx, Int, Int)]
 learnedClauseInfo db = do
@@ -160,7 +173,7 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise
       assignment <- newVarMap nVars 0
       varLevel <- newVarMap nVars 0
       varReason <- newVarMap nVars 0
-      (queue :: GrowVec.GrowVec s (Lit, ClauseIdx)) <- GrowVec.new nVars
+      -- index into the trail, pointing at the next literal to propagate
       (queueHeadRef :: PrimVar s Int) <- newPrimVar (0::Int)
       (trail :: GrowVec.GrowVec s Lit) <- GrowVec.new nVars
       (stack :: GrowVec.GrowVec s Int) <- GrowVec.new 10
@@ -179,19 +192,16 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise
           return $ sign l * val
         {-# INLINE literalValue #-}
 
-        assign :: Lit -> ClauseIdx -> ST s ClauseIdx
+        assign :: Lit -> ClauseIdx -> ST s ()
         assign lit reason = do
-          value <- literalValue lit
-          case value of
-            1 -> return noClause  -- already true
-            -1 -> return reason -- already false, conflict
-            _ -> do
-                writeVarMap phases (var lit) $ sign lit
-                writeVarMap assignment (var lit) $ sign lit
-                GrowVec.height stack >>= writeVarMap varLevel (var lit)
-                writeVarMap varReason (var lit) reason
-                GrowVec.push trail lit
-                falsifyWatches (neg lit)
+          when debug $ do
+            value <- literalValue lit
+            assert "can't assign conflict or already assigned" $ value == 0
+          writeVarMap phases (var lit) $ sign lit
+          writeVarMap assignment (var lit) $ sign lit
+          GrowVec.height stack >>= writeVarMap varLevel (var lit)
+          writeVarMap varReason (var lit) reason
+          GrowVec.push trail lit
 
         falsifyWatches :: Lit -> ST s ClauseIdx
         falsifyWatches p = {-# SCC falsifyWatches #-} do
@@ -225,7 +235,7 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise
                         VUM.swap clause i 1
                         return False
                       Nothing | otherVal == 0 -> do
-                        GrowVec.push queue (otherLit, c)
+                        assign otherLit c
                         return True
                       Nothing | otherVal == -1 -> do
                         writePrimVar conflictRef c
@@ -251,6 +261,8 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise
           t <- GrowVec.toList trail
           counter <- newPrimVar (0::Int)
           forM_ t $ \lit -> do
+            val <- literalValue lit
+            assert "every trail literal must be true" $ val == 1
             reason <- readVarMap varReason (var lit)
             when (reason == noClause) (modifyPrimVar counter (+1))
             level <- readVarMap varLevel (var lit)
@@ -297,33 +309,23 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise
 
         dequeue = do
           queueHead <- readPrimVar queueHeadRef
-          queueTail <- GrowVec.height queue
-          if queueHead < queueTail then do
+          trailHeight <- GrowVec.height trail
+          if queueHead < trailHeight then do
              modifyPrimVar queueHeadRef (+1)
-             val <- GrowVec.read queue queueHead
+             val <- GrowVec.read trail queueHead
              return $ Just val
           else do
-            clearQueue
             return Nothing
 
-        clearQueue = do
-          GrowVec.clear queue
-          writePrimVar queueHeadRef 0
-
-        drainQueue = do
+        propagate = do
           pending <- dequeue
           case pending of
-              Just (lit, reason) -> do
-                conflict <- assign lit reason
+              Just lit -> do
+                conflict <- falsifyWatches (neg lit)
                 if conflict == noClause
-                  then drainQueue
+                  then propagate
                   else return conflict
               Nothing -> return noClause
-
-        propagate = do
-          conflict <- drainQueue
-          unless (conflict == noClause) clearQueue
-          return conflict
 
         undoTo :: Int -> ST s ()
         undoTo toLevel = {-# SCC "undoTo" #-} do
@@ -335,10 +337,10 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise
             forM_ [h - 1, h - 2 .. mark] $ \n -> do
               GrowVec.read trail n >>= unassign
             GrowVec.truncate trail mark
+            writePrimVar queueHeadRef mark
           GrowVec.truncate stack toLevel
 
-        unassign lit = do
-          writeVarMap assignment (var lit) 0
+        unassign lit = writeVarMap assignment (var lit) 0
 
         touchLit l = do
           inc <- readPrimVar incRef
@@ -411,7 +413,7 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise
                       GrowVec.push (watches `atLit` a) learnedClauseIdx
                       GrowVec.push (watches `atLit` b) learnedClauseIdx
                     _ -> return ()
-                  GrowVec.push queue (head learned, learnedClauseIdx)
+                  assign (head learned) learnedClauseIdx
                   search
             else do
               budget <- readPrimVar restartBudgetRef
@@ -426,7 +428,7 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise
                   phase <- readVarMap phases v
                   mark <- GrowVec.height trail
                   GrowVec.push stack mark
-                  GrowVec.push queue (withSign v phase, noClause)
+                  assign (withSign v phase) noClause
                   search
 
         restart = do
@@ -456,14 +458,16 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise
                   return (Just v, elemVal)
           in fst <$> ifoldVarsM' folder (Nothing, -1.0) activity
 
-      liveIndices <- liveClauses db
-      forM_ liveIndices $ \c -> do
-        clause <- borrowClause db c
-        when (VUM.length clause == 1) $ do
-          firstLit <- VUM.unsafeRead clause 0
-          GrowVec.push queue (firstLit, c)
+        assignUnit (clause, lit) = do
+          val <- literalValue lit
+          when (val == 0) $ assign lit clause
+          return $ val == -1
 
-      search
+      units <- findUnitClauses db
+      unitConflicts <- filterM assignUnit units
+      if null unitConflicts
+        then search
+        else emitRup [] >> return Nothing
 
 resolve :: (Level, Lit) -> S.Set (Level, Lit) -> S.Set (Level, Lit) -> S.Set (Level, Lit)
 resolve on@(level, lit) working with = S.delete on $ S.delete on' $ S.union working with
