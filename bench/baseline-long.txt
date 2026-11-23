@@ -1,0 +1,12 @@
+assoc-256 13568
+barrel9 35882
+longmult10 timeout
+longmult8 35287
+mul-succ-10 44443
+mul-tree-9 timeout
+mul-tree-shared-8 42516
+pipe4 8143
+pipe5 36783
+rand225 8015
+wang-18 4436
+rand225-sat 3247
