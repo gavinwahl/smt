@@ -2,7 +2,7 @@
 {-# OPTIONS_GHC -fplugin=Test.Inspection.Plugin #-}
 module Cdcl (cdcl, cdclRup, inspectionTestResult, resolve) where
 
-import Data.List (sortOn)
+import Data.List (sortOn, group)
 import Control.Monad.ST
 import Data.STRef
 import Control.Monad
@@ -89,6 +89,7 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise
       pruneIntervalRef <- newPrimVar firstPrune
       nextPruneAtRef <- newPrimVar firstPrune
       varheap <- VarHeap.new nVars activity
+      seen <- newVarMap nVars False
 
       let
         literalValue :: Lit -> ST s Int
@@ -218,6 +219,11 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise
             inserted <- VarHeap.inHeap varheap v
             assert "all unassigned variables must be in the heap" $ val /= 0 || inserted
 
+        checkSeen = do
+          forM_ (allVars nVars) $ \v -> do
+            flag <- readVarMap seen v
+            assert ("nothing can be left in seen after analysis", v) (not flag)
+
         dequeue = do
           queueHead <- readPrimVar queueHeadRef
           trailHeight <- GrowVec.height trail
@@ -255,7 +261,7 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise
           writeVarMap assignment (var lit) 0
           VarHeap.insert varheap (var lit)
 
-        touchLit l = do
+        bumpActivity l = do
           inc <- readPrimVar incRef
           value <- readVarMap activity (var l)
           let after = value + inc
@@ -265,9 +271,10 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise
              modifyPrimVar incRef (/1e100)
              forM_ (allVars nVars) $ modifyVarMap activity (/1e100)
 
-        analysis c = {-# SCC analysis #-} do
-          currentLevel <- GrowVec.height stack
+        decayActivity = modifyPrimVar incRef (/0.95)
 
+        analysisOld c = do
+          currentLevel <- GrowVec.height stack
           let annotate = VUM.foldM' annotateLitLevel S.empty
               annotateLitLevel set lit = do
                 level <- readVarMap varLevel (var lit)
@@ -287,7 +294,6 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise
                         then do
                           reason <- readVarMap varReason (var lit)
                           assert "got decision variable in analysis" $ reason /= noClause
-                          touchLit lit
                           clause <- borrowClause db reason
                           annotatedClause <- annotate clause
                           loop (n - 1) $ resolve (currentLevel, lit) workingClause annotatedClause
@@ -295,17 +301,72 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise
                           loop (n - 1) workingClause
 
           clause <- borrowClause db c
-          VUM.forM_ clause touchLit
-          modifyPrimVar incRef (/0.95)
           trailHeight <- GrowVec.height trail
           workingClause <- S.toDescList <$> (loop (trailHeight - 1) =<< annotate clause)
           let noLevelZero = takeWhile ((/=0) . fst) workingClause
               lbd = S.size $ S.fromList $ map fst noLevelZero
               learned = map snd noLevelZero
-          emitRup $ map toDimacs learned
           return $ case workingClause of
                      (_, _):(l2, _):_ -> (l2, learned, lbd)
                      _ -> (0, learned, lbd)
+
+        analysis conflict = {-# SCC "analysis" #-} do
+          -- Start with the conflict clause. While it contains more than one literal
+          -- from the current decision level, take the most recently assigned of them
+          -- and replace it with the other literals of its reason clause. What remains
+          -- is the learned clause. The backjump level is the second-highest level in
+          -- it, or 0 if it has only one literal.
+          currentLevel <- GrowVec.height stack
+          currentCount <- newPrimVar (0::Int)
+          lowerLits <- newSTRef []
+          let mergeClause clause = do
+                VUM.forM_ clause $ \lit -> do
+                  level <- readVarMap varLevel (var lit)
+                  isSeen <- readVarMap seen (var lit)
+                  unless (level == 0 || isSeen) $ do
+                    writeVarMap seen (var lit) True
+                    if level == currentLevel
+                       then modifyPrimVar currentCount (1+)
+                       else do
+                         modifySTRef' lowerLits ((level, lit):)
+              nextSeen :: Int -> ST s (Int, Lit)
+              nextSeen (-1) = error "nextSeen ran off the trail"
+              nextSeen trailIndex = do
+                lit <- GrowVec.read trail trailIndex
+                isSeen <- readVarMap seen (var lit)
+                if isSeen
+                  then return (trailIndex, lit)
+                  else nextSeen (trailIndex - 1)
+              loop :: Int -> ST s Lit
+              loop trailIndex = do
+                (index, lit) <- nextSeen trailIndex
+                count <- modifyAndReadPrimVar currentCount (subtract 1)
+                if count == 0
+                   then return lit
+                   else do
+                      reason <- readVarMap varReason (var lit)
+                      bumpActivity lit
+                      assert "got decision variable in analysis" $ reason /= noClause
+                      mergeClause =<< borrowClause db reason
+                      writeVarMap seen (var lit) False
+                      loop (index - 1)
+
+          clause <- borrowClause db conflict
+          VUM.forM_ clause bumpActivity
+          mergeClause clause
+          trailHeight <- GrowVec.height trail
+          uip <- loop (trailHeight - 1)
+          lower <- readSTRef lowerLits
+          let sortedLower = sortOn Down lower
+              lbd = 1 + length (group $ map fst sortedLower)
+              backjump = case sortedLower of
+                           [] -> 0
+                           ((level, _):_) -> level
+              learned = neg uip:map snd sortedLower
+          forM_ learned $ \lit -> do
+            writeVarMap seen (var lit) False
+          when debug checkSeen
+          return (backjump, learned, lbd)
 
         search = do
           conflict <- propagate
@@ -320,6 +381,12 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise
                    return Nothing
                  else do
                   (backjump, learned, lbd) <- analysis conflict
+                  when debug $ do
+                    (backjump', learned', lbd') <- analysisOld conflict
+                    assert ("algorithms match", backjump, backjump', learned, learned', lbd, lbd') $
+                      backjump == backjump' && learned == learned' && lbd == lbd'
+                  decayActivity
+                  emitRup $ map toDimacs learned
                   undoTo backjump
                   learnedClauseIdx <- addLearnedClause db learned lbd
                   case learned of
