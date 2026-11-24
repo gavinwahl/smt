@@ -27,6 +27,12 @@ deriving newtype instance VGM.MVector VU.MVector Lit
 deriving newtype instance VG.Vector   VU.Vector  Lit
 instance VU.Unbox Lit
 
+newtype instance VU.MVector s Var = MV_Var (VU.MVector s Int)
+newtype instance VU.Vector    Var = V_Var  (VU.Vector Int)
+deriving newtype instance VGM.MVector VU.MVector Var
+deriving newtype instance VG.Vector   VU.Vector  Var
+instance VU.Unbox Var
+
 
 {-# INLINE fromDimacs #-}
 fromDimacs :: Int -> Lit

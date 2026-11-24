@@ -19,6 +19,7 @@ import GHC.Stack
 import qualified GrowVec
 import Lits
 import ClauseDB
+import qualified VarHeap
 
 
 buildWatches :: (PrimMonad m) => Int -> ClauseDB (PrimState m) -> m (LitMap (GrowVec.GrowVec (PrimState m) ClauseIdx))
@@ -87,6 +88,7 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise
       phases <- newVarMap nVars (-1::Int)
       pruneIntervalRef <- newPrimVar firstPrune
       nextPruneAtRef <- newPrimVar firstPrune
+      varheap <- VarHeap.new nVars activity
 
       let
         literalValue :: Lit -> ST s Int
@@ -210,6 +212,12 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise
           watchedCount <- foldLitsM' step 0 watches
           assert "total two watchers per non-unit clause" $ size2ClauseCount * 2 == watchedCount
 
+        checkVarHeap = do
+          forM_ (allVars nVars) $ \v -> do
+            val <- readVarMap assignment v
+            inserted <- VarHeap.inHeap varheap v
+            assert "all unassigned variables must be in the heap" $ val /= 0 || inserted
+
         dequeue = do
           queueHead <- readPrimVar queueHeadRef
           trailHeight <- GrowVec.height trail
@@ -243,13 +251,16 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise
             writePrimVar queueHeadRef mark
           GrowVec.truncate stack toLevel
 
-        unassign lit = writeVarMap assignment (var lit) 0
+        unassign lit = do
+          writeVarMap assignment (var lit) 0
+          VarHeap.insert varheap (var lit)
 
         touchLit l = do
           inc <- readPrimVar incRef
           value <- readVarMap activity (var l)
           let after = value + inc
           writeVarMap activity (var l) after
+          VarHeap.bumped varheap (var l)
           when (after >= 1e100) $ do
              modifyPrimVar incRef (/1e100)
              forM_ (allVars nVars) $ modifyVarMap activity (/1e100)
@@ -341,6 +352,7 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise
           count <- learnedClauseCount db
           threshold <- readPrimVar nextPruneAtRef
           when (count > threshold) pruneLearned
+          when debug checkVarHeap
 
         pruneLearned = do
           interval <- modifyAndReadPrimVar pruneIntervalRef (+pruneRaise)
@@ -352,19 +364,22 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise
           forLitsM_ watches $ \watch -> do
             GrowVec.filterM (fmap not . isClauseDeleted db) watch
 
-        chooseNextBranch = {-# SCC "chooseNextBranch" #-}
-          let folder best@(_, maxVal) v elemVal = do
-                assignmentVal <- readVarMap assignment v
-                if assignmentVal /= 0 || maxVal >= elemVal
-                  then return best
-                else do
-                  return (Just v, elemVal)
-          in fst <$> ifoldVarsM' folder (Nothing, -1.0) activity
+        chooseNextBranch = {-# SCC "chooseNextBranch" #-} do
+          popped <- VarHeap.pop varheap
+          case popped of
+            Nothing -> return Nothing
+            Just v -> do
+              assignmentVal <- readVarMap assignment v
+              if assignmentVal == 0
+                then return $ Just v
+                else chooseNextBranch
 
         assignUnit (clause, lit) = do
           val <- literalValue lit
           when (val == 0) $ assign lit clause
           return $ val == -1
+
+      forM_ (allVars nVars) $ VarHeap.insert varheap
 
       units <- findUnitClauses db
       unitConflicts <- filterM assignUnit units
