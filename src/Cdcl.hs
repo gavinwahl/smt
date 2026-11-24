@@ -1,8 +1,8 @@
 {-# LANGUAGE RecordWildCards, TemplateHaskell #-}
 {-# OPTIONS_GHC -fplugin=Test.Inspection.Plugin #-}
-module Cdcl (cdcl, cdclRup, inspectionTestResult, resolve, clauseDbToList) where
+module Cdcl (cdcl, cdclRup, inspectionTestResult, resolve) where
 
-import Data.List (nub, sortOn)
+import Data.List (sortOn)
 import Control.Monad.ST
 import Data.STRef
 import Control.Monad
@@ -15,104 +15,11 @@ import Test.Inspection
 import Data.Bits (countLeadingZeros, finiteBitSize, shiftL)
 import Data.Ord
 import GHC.Stack
-import Data.Maybe
-
-import qualified Data.Vector.Unboxed as VU
 
 import qualified GrowVec
 import Lits
+import ClauseDB
 
-
-data ClauseDB s = ClauseDB
-  { literals :: !(GrowVec.GrowVec s Lit)
-  , starts :: !(GrowVec.GrowVec s Int)
-  , originalClauseCount :: !Int
-    -- either LBD score or -1 for deleted
-  , lbds :: !(GrowVec.GrowVec s Int)
-  }
-
-buildClauseDb :: (PrimMonad m) => [[Lit]] -> m (ClauseDB (PrimState m))
-buildClauseDb formula = do
-    literals <- GrowVec.fromVec literalVec
-    let startsVec = VU.fromList startList
-        originalClauseCount = VU.length startsVec - 1
-    starts <- GrowVec.fromVec startsVec
-    lbds <- GrowVec.replicate originalClauseCount 0
-    return ClauseDB { .. }
-  where
-    -- Remove repeated literals because the watched literals must be different.
-    clauseVecs = map (VU.fromList . nub) formula
-    literalVec = VU.concat clauseVecs
-    startList = scanl (\x c -> x + VU.length c) 0 clauseVecs
-
-{-# INLINE getClauseCount #-}
-getClauseCount :: (PrimMonad m) => ClauseDB (PrimState m) -> m Int
-getClauseCount db = subtract 1 <$> GrowVec.height (starts db)
-
-findUnitClauses :: (PrimMonad m) => ClauseDB (PrimState m) -> m [(ClauseIdx, Lit)]
-findUnitClauses db = do
-  live <- liveClauses db
-  units <- forM live $ \idx -> do
-    clause <- borrowClause db idx
-    if VUM.length clause == 1
-      then do
-        first <- VUM.read clause 0
-        return $ Just (idx, first)
-      else return Nothing
-  return $ catMaybes units
-
-clauseDbToList :: (PrimMonad m) => ClauseDB (PrimState m) -> m [[Lit]]
-clauseDbToList db = do
-  n <- getClauseCount db
-  forM [0..n-1] $ \c -> do
-    clause <- borrowClause db c
-    VUM.foldr' (:) [] clause
-
--- may not be retained across addClause
-{-# INLINE borrowClause #-}
-borrowClause :: (HasCallStack, PrimMonad m) => ClauseDB (PrimState m) -> Int -> m (VUM.MVector (PrimState m) Lit)
-borrowClause db idx = do
-  starts <- GrowVec.borrow (starts db)
-  start <- VUM.read starts idx
-  end <- VUM.read starts (idx + 1)
-  GrowVec.slice start (end - start) (literals db)
-
-addLearnedClause :: (PrimMonad m) => ClauseDB (PrimState m) -> [Lit] -> Int -> m ClauseIdx
-addLearnedClause db@ClauseDB { .. } clause lbd = do
-  forM_ clause $ GrowVec.push literals
-  count <- getClauseCount db
-  end <- GrowVec.read starts count
-  GrowVec.push starts (end + length clause)
-  GrowVec.push lbds lbd
-  return count
-
-deleteClause :: (PrimMonad m) => ClauseDB (PrimState m) -> ClauseIdx -> m ()
-deleteClause db i = do
-  GrowVec.write (lbds db) i (-1)
-
-learnedClauseCount :: (PrimMonad m) => ClauseDB (PrimState m) -> m Int
-learnedClauseCount db = do
-  count <- getClauseCount db
-  return $ count - originalClauseCount db
-
-isClauseDeleted :: (PrimMonad m) => ClauseDB (PrimState m) -> ClauseIdx -> m Bool
-isClauseDeleted db i = do
-  lbd <- GrowVec.read (lbds db) i
-  return $ lbd == -1
-
-liveClauses :: (PrimMonad m) => ClauseDB (PrimState m) -> m [ClauseIdx]
-liveClauses db = do
-  count <- getClauseCount db
-  filterM (fmap not . isClauseDeleted db) [0..count-1]
-
-learnedClauseInfo :: (PrimMonad m) => ClauseDB (PrimState m) -> m [(ClauseIdx, Int, Int)]
-learnedClauseInfo db = do
-  count <- getClauseCount db
-  liveIndices <- filterM (fmap not . isClauseDeleted db) [originalClauseCount db..count-1]
-  forM liveIndices $ \i -> do
-    lbd <- GrowVec.read (lbds db) i
-    clause <- borrowClause db i
-    return (i, lbd, VUM.length clause)
 
 buildWatches :: (PrimMonad m) => Int -> ClauseDB (PrimState m) -> m (LitMap (GrowVec.GrowVec (PrimState m) ClauseIdx))
 buildWatches nVars db = do
@@ -145,11 +52,7 @@ modifyAndReadPrimVar ref f = do
   writePrimVar ref newVal
   return newVal
 
-type ClauseIdx = Int
 type Level = Int
-
-noClause :: ClauseIdx
-noClause = -1
 
 cdcl :: Int -> [[Int]] -> Maybe [Int]
 cdcl nVars formula = runST $ cdclCore nVars formula False (const $ return ()) 2000 300
@@ -172,7 +75,7 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise
       -- variable -> -1, 0, 1.
       assignment <- newVarMap nVars 0
       varLevel <- newVarMap nVars 0
-      varReason <- newVarMap nVars 0
+      varReason <- newVarMap nVars noClause
       -- index into the trail, pointing at the next literal to propagate
       (queueHeadRef :: PrimVar s Int) <- newPrimVar (0::Int)
       (trail :: GrowVec.GrowVec s Lit) <- GrowVec.new nVars
@@ -493,4 +396,7 @@ inspectionTestResult = [$(inspectTest $ mkObligation 'cdcl (NoUseOf
   , 'GrowVec.swap
   , 'GrowVec.borrow
   , 'GrowVec.write
+  , 'borrowClause
+  , 'learnedClauseCount
+  , 'addLearnedClause
   ]))]
