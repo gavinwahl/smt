@@ -93,6 +93,7 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise
       varheap <- VarHeap.new nVars activity
       seen <- newVarMap nVars False
       learnedBuffer <- GrowVec.new 10
+      removedBuffer <- GrowVec.new 10
 
       let
         literalValue :: Lit -> ST s Int
@@ -346,6 +347,7 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise
           mergeClause clause  -- start learnedBuffer with the conflict clause
           trailHeight <- GrowVec.height trail
           uip <- loop (trailHeight - 1)  -- resolve down the trail
+          minimizeLearned
           (backjump, lbd) <- postprocessLearned uip
 
           GrowVec.forM_ learnedBuffer $ \lit -> do
@@ -356,6 +358,35 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise
             checkLearnedClause backjump lbd
 
           return (backjump, lbd)
+
+        minimizeLearned = do
+          let keep index lit = do
+                if index == 0 then
+                  return True -- asserting literal is always index 0
+                else do
+                  toss <- redundant lit
+                  when toss $ GrowVec.push removedBuffer lit
+                  return $ not toss
+              -- A literal is redundant when it has a reason and every other
+              -- literal of the reason is seen or at level 0. Those literals
+              -- imply it.
+              redundant lit = do
+                reason <- readVarMap varReason (var lit)
+                if reason == noClause then
+                  return False
+                else do
+                  clause <- borrowClause db reason
+                  vectorAllM marked clause
+              marked lit = do
+                level <- readVarMap varLevel (var lit)
+                s <- readVarMap seen (var lit)
+                return $ s || level == 0
+          -- analysis uses learnedBuffer to know what to unmark, so it's our
+          -- responsibility to unmark what we drop.
+          GrowVec.clear removedBuffer
+          GrowVec.ifilterM keep learnedBuffer
+          GrowVec.forM_ removedBuffer $ \lit -> do
+            writeVarMap seen (var lit) False
 
         checkLearnedClause backjump lbd = do
           learned <- GrowVec.toList learnedBuffer
@@ -463,6 +494,17 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise
 
 assert :: (HasCallStack, Show a, Monad m) => a -> Bool -> m ()
 assert reason cond = unless cond (error $ show reason)
+
+{-# INLINE vectorAllM #-}
+vectorAllM :: (PrimMonad m, VUM.Unbox a) => (a -> m Bool) -> VUM.MVector (PrimState m) a -> m Bool
+vectorAllM predicate vector = loop (VUM.length vector)
+  where
+    loop 0 = return True
+    loop n = do
+      satisfied <- predicate =<< VUM.read vector (n - 1)
+      if satisfied
+        then loop (n - 1)
+        else return False
 
 inspectionTestResult :: [Result]
 inspectionTestResult = [$(inspectTest $ mkObligation 'cdcl (NoUseOf

@@ -1,10 +1,9 @@
 {-# LANGUAGE RecordWildCards #-}
 
 module GrowVec (
-  new, push, pop, height, clear, toList, read, fromVec,
-  slice, forM_, foldM', replicate, modify, filterM, fromList,
-  truncate, swap, borrow, write, extend, tail,
-  GrowVec
+  new, push, pop, height, clear, toList, read, fromVec, slice, forM_, foldM',
+  replicate, modify, filterM, ifilterM, fromList, truncate, swap, borrow,
+  write, extend, tail, GrowVec
 ) where
 
 import Prelude hiding (length, read, replicate, truncate, tail)
@@ -121,17 +120,22 @@ modify stack f idx = do
 -- | In-place filter.
 {-# INLINE filterM #-}
 filterM :: (PrimMonad m, VUM.Unbox a) => (a -> m Bool) -> GrowVec (PrimState m) a -> m ()
-filterM f stack = do
+filterM f = GrowVec.ifilterM (\_ val -> f val)
+
+-- | In-place filter, predicate passed index then value
+{-# INLINE ifilterM #-}
+ifilterM :: (PrimMonad m, VUM.Unbox a) => (Int -> a -> m Bool) -> GrowVec (PrimState m) a -> m ()
+ifilterM f stack = do
     live <- borrow stack
-    let step wp val = do
-          satisfied <- f val
+    let step wp index val = do
+          satisfied <- f index val
           if satisfied
              then do
                VUM.write live wp val
                return (wp + 1)
             else
                return wp
-    wp <- VUM.foldM' step 0 live
+    wp <- VUM.ifoldM' step 0 live
     writePrimVar (size stack) wp
 
 {-# INLINE fromList #-}
