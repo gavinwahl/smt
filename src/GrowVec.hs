@@ -3,17 +3,18 @@
 module GrowVec (
   new, push, pop, height, clear, toList, read, fromVec,
   slice, forM_, foldM', replicate, modify, filterM, fromList,
-  truncate, swap, borrow, write,
+  truncate, swap, borrow, write, extend, tail,
   GrowVec
 ) where
 
-import Prelude hiding (length, read, replicate, truncate)
+import Prelude hiding (length, read, replicate, truncate, tail)
 import Data.Primitive.PrimVar
 import Data.Primitive.MutVar
 import Control.Monad.Primitive
 import Control.Monad (when)
 import qualified Data.Vector.Unboxed as VU
 import qualified Data.Vector.Unboxed.Mutable as VUM
+import GHC.Stack
 
 
 data GrowVec s a = GrowVec
@@ -34,17 +35,17 @@ push stack x = do
   sz <- readPrimVar (size stack)
   vec' <- readMutVar $ items stack
   vec <- if sz == VUM.length vec'
-          then grow stack
+          then grow stack 1
           else return vec'
   VUM.write vec sz x
   writePrimVar (size stack) (sz + 1)
 
 {-# NOINLINE grow #-}
-grow :: (PrimMonad m, VUM.Unbox a) => GrowVec (PrimState m) a -> m (VUM.MVector (PrimState m) a)
-grow stack = do
+grow :: (PrimMonad m, VUM.Unbox a) => GrowVec (PrimState m) a -> Int -> m (VUM.MVector (PrimState m) a)
+grow stack extra = do
   vec <- readMutVar $ items stack
   sz <- readPrimVar (size stack)
-  grown <- VUM.grow vec (max 1 sz)
+  grown <- VUM.grow vec (max extra sz)
   writeMutVar (items stack) grown
   return grown
 
@@ -149,7 +150,7 @@ borrow stack = do
   return $ VUM.unsafeSlice 0 sz vec
 
 {-# INLINE truncate #-}
-truncate :: PrimMonad m => GrowVec (PrimState m) a -> Int -> m ()
+truncate :: (HasCallStack, PrimMonad m) => GrowVec (PrimState m) a -> Int -> m ()
 truncate stack newSize = do
   sz <- readPrimVar (size stack)
   when (newSize > sz) $ reportError "truncate cannot grow a GrowVec"
@@ -167,6 +168,29 @@ write stack idx val = do
   live <- borrow stack
   VUM.write live idx val
 
+-- Allocate some space at the end and return a slice of it. Must not be
+-- retained across growth.
+{-# INLINE extend #-}
+extend :: (HasCallStack, PrimMonad m, VUM.Unbox a) => GrowVec (PrimState m) a -> Int -> m (VUM.MVector (PrimState m) a)
+extend stack len = do
+  sz <- readPrimVar (size stack)
+  let newLen = len + sz
+  vec' <- readMutVar $ items stack
+  vec <- if newLen > VUM.length vec'
+          then grow stack len
+          else return vec'
+  writePrimVar (size stack) newLen
+  return $ VUM.slice sz len vec
+
+-- A slice of elements but the first. Must not be retained across growth.
+{-# INLINE tail #-}
+tail :: (PrimMonad m, VUM.Unbox a) => GrowVec (PrimState m) a -> m (VUM.MVector (PrimState m) a)
+tail stack = do
+  vec <- readMutVar $ items stack
+  sz <- readPrimVar $ size stack
+  when (sz < 1) $ reportError "tail of empty GrowVec"
+  return $ VUM.unsafeSlice 1 (sz - 1) vec
+
 {-# NOINLINE reportError #-}
-reportError :: String -> a
+reportError :: HasCallStack => String -> a
 reportError = error

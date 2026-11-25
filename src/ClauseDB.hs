@@ -87,12 +87,15 @@ borrowClause db (ClauseIdx idx) = do
   GrowVec.slice start (end - start) (literals db)
 
 {-# INLINE addLearnedClause #-}
-addLearnedClause :: (PrimMonad m) => ClauseDB (PrimState m) -> [Lit] -> Int -> m ClauseIdx
-addLearnedClause db@ClauseDB { .. } clause lbd = do
-  forM_ clause $ GrowVec.push literals
+addLearnedClause :: PrimMonad m => ClauseDB (PrimState m) -> GrowVec.GrowVec (PrimState m) Lit -> Int -> m ClauseIdx
+addLearnedClause db@ClauseDB { .. } clause lbd =  do
+  clauseLen <- GrowVec.height clause
+  space <- GrowVec.extend literals clauseLen
+  clauseVec <- GrowVec.borrow clause
+  VUM.copy space clauseVec
   count <- getClauseCount db
   end <- GrowVec.read starts count
-  GrowVec.push starts (end + length clause)
+  GrowVec.push starts (end + clauseLen)
   GrowVec.push lbds lbd
   return (ClauseIdx count)
 

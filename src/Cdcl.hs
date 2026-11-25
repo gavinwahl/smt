@@ -2,7 +2,7 @@
 {-# OPTIONS_GHC -fplugin=Test.Inspection.Plugin #-}
 module Cdcl (cdcl, cdclRup, inspectionTestResult, resolve) where
 
-import Data.List (sortOn, group)
+import Data.List (sortOn, sort)
 import Control.Monad.ST
 import Data.STRef
 import Control.Monad
@@ -11,6 +11,7 @@ import Data.Primitive.Types
 import Control.Monad.Primitive
 import qualified Data.Vector.Unboxed.Mutable as VUM
 import qualified Data.Set as S
+import qualified Data.IntSet as IS
 import Test.Inspection
 import Data.Bits (countLeadingZeros, finiteBitSize, shiftL)
 import Data.Ord
@@ -61,15 +62,17 @@ cdcl nVars formula = runST $ cdclCore nVars formula False (const $ return ()) 20
 cdclRup :: Int -> [[Int]] -> ([[Int]], Maybe [Int])
 cdclRup nVars formula = runST $ do
   rupCollector <- newSTRef []
-  let emitRup clause = modifySTRef' rupCollector (clause:)
+  let emitRup getClause = do
+        clause <- getClause
+        modifySTRef' rupCollector (clause:)
   model <- cdclCore nVars formula True emitRup 5 10
   rup <- readSTRef rupCollector
   return (reverse rup, model)
 
 {-# INLINE cdclCore #-}
-cdclCore :: Int -> [[Int]] -> Bool -> ([Int] -> ST s ()) -> Int -> Int -> ST s (Maybe [Int])
+cdclCore :: Int -> [[Int]] -> Bool -> (ST s [Int] -> ST s ()) -> Int -> Int -> ST s (Maybe [Int])
 cdclCore nVars formula debug emitRup firstPrune pruneRaise
-  | any null formula = emitRup [] >> return Nothing
+  | any null formula = emitRup (return []) >> return Nothing
   | otherwise = do
       db <- buildClauseDb (map (map fromDimacs) formula)
       watches <- buildWatches nVars db
@@ -90,6 +93,7 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise
       nextPruneAtRef <- newPrimVar firstPrune
       varheap <- VarHeap.new nVars activity
       seen <- newVarMap nVars False
+      learnedBuffer <- GrowVec.new 10
 
       let
         literalValue :: Lit -> ST s Int
@@ -318,7 +322,6 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise
           -- it, or 0 if it has only one literal.
           currentLevel <- GrowVec.height stack
           currentCount <- newPrimVar (0::Int)
-          lowerLits <- newSTRef []
           let mergeClause clause = do
                 VUM.forM_ clause $ \lit -> do
                   level <- readVarMap varLevel (var lit)
@@ -328,7 +331,7 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise
                     if level == currentLevel
                        then modifyPrimVar currentCount (1+)
                        else do
-                         modifySTRef' lowerLits ((level, lit):)
+                         GrowVec.push learnedBuffer lit
               nextSeen :: Int -> ST s (Int, Lit)
               nextSeen (-1) = error "nextSeen ran off the trail"
               nextSeen trailIndex = do
@@ -350,23 +353,51 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise
                       mergeClause =<< borrowClause db reason
                       writeVarMap seen (var lit) False
                       loop (index - 1)
+              postprocessLearned uip = do
+                slice <- GrowVec.tail learnedBuffer
+                let step (highestLevel, highestIndex, !set) index lit = do
+                      level <- readVarMap varLevel (var lit)
+                      if level > highestLevel
+                       then return (level, index, IS.insert level set)
+                       else return (highestLevel, highestIndex, IS.insert level set)
+                (backjump, index, levelSet) <- VUM.ifoldM' step (0, 0, IS.empty) slice
+                GrowVec.write learnedBuffer 0 (neg uip)
+                when (index > 0) $ GrowVec.swap learnedBuffer 1 (index + 1)
+                return (backjump, 1 + IS.size levelSet)
+
+          -- learnedBuffer holds the learned clause, with slot 0 reserved for
+          -- the asserting literal. After resolution, the asserting literal is
+          -- placed into slot 0 and a literal at the backjump level is swapped
+          -- into slot 1.
+          GrowVec.clear learnedBuffer
+          GrowVec.push learnedBuffer $ fromDimacs 0  -- save space for asserting literal
 
           clause <- borrowClause db conflict
           VUM.forM_ clause bumpActivity
-          mergeClause clause
+          mergeClause clause  -- start learnedBuffer with the conflict clause
           trailHeight <- GrowVec.height trail
-          uip <- loop (trailHeight - 1)
-          lower <- readSTRef lowerLits
-          let sortedLower = sortOn Down lower
-              lbd = 1 + length (group $ map fst sortedLower)
-              backjump = case sortedLower of
-                           [] -> 0
-                           ((level, _):_) -> level
-              learned = neg uip:map snd sortedLower
-          forM_ learned $ \lit -> do
+          uip <- loop (trailHeight - 1)  -- resolve down the trail
+          (backjump, lbd) <- postprocessLearned uip
+
+          GrowVec.forM_ learnedBuffer $ \lit -> do
             writeVarMap seen (var lit) False
-          when debug checkSeen
-          return (backjump, learned, lbd)
+
+          when debug $ do
+            checkSeen
+            checkConflictAnalysis conflict backjump lbd
+
+          return (backjump, lbd)
+
+        checkConflictAnalysis conflict backjump lbd = do
+          learned <- GrowVec.toList learnedBuffer
+          (backjump', learned', lbd') <- analysisOld conflict
+          assert ("algorithms match", backjump, backjump', lbd, lbd') $
+            backjump == backjump' && lbd == lbd'
+          assert ("uip matches exactly", learned, learned') $ take 1 learned == take 1 learned'
+          assert ("clauses are the same", learned, learned') $ sort learned == sort learned'
+          when (length learned >= 2) $ do
+            expectedBackjump <- readVarMap varLevel $ var (learned !! 1)
+            assert "2nd lit is backjump" $ expectedBackjump == backjump
 
         search = do
           conflict <- propagate
@@ -377,24 +408,21 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise
                level <- GrowVec.height stack
                if level == 0
                  then do
-                   emitRup []
+                   emitRup (return [])
                    return Nothing
                  else do
-                  (backjump, learned, lbd) <- analysis conflict
-                  when debug $ do
-                    (backjump', learned', lbd') <- analysisOld conflict
-                    assert ("algorithms match", backjump, backjump', learned, learned', lbd, lbd') $
-                      backjump == backjump' && learned == learned' && lbd == lbd'
+                  (backjump, lbd) <- analysis conflict
                   decayActivity
-                  emitRup $ map toDimacs learned
+                  emitRup (map toDimacs <$> GrowVec.toList learnedBuffer)
                   undoTo backjump
-                  learnedClauseIdx <- addLearnedClause db learned lbd
-                  case learned of
-                    a:b:_ -> do
-                      GrowVec.push (watches `atLit` a) learnedClauseIdx
-                      GrowVec.push (watches `atLit` b) learnedClauseIdx
-                    _ -> return ()
-                  assign (head learned) learnedClauseIdx
+                  learnedClauseIdx <- addLearnedClause db learnedBuffer lbd
+                  len <- GrowVec.height learnedBuffer
+                  asserting <- GrowVec.read learnedBuffer 0
+                  when (len >= 2) $ do
+                    secondWatch <- GrowVec.read learnedBuffer 1
+                    GrowVec.push (watches `atLit` asserting) learnedClauseIdx
+                    GrowVec.push (watches `atLit` secondWatch) learnedClauseIdx
+                  assign asserting learnedClauseIdx
                   search
             else do
               budget <- readPrimVar restartBudgetRef
@@ -452,7 +480,7 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise
       unitConflicts <- filterM assignUnit units
       if null unitConflicts
         then search
-        else emitRup [] >> return Nothing
+        else emitRup (return []) >> return Nothing
 
 resolve :: (Level, Lit) -> S.Set (Level, Lit) -> S.Set (Level, Lit) -> S.Set (Level, Lit)
 resolve on@(level, lit) working with = S.delete on $ S.delete on' $ S.union working with
@@ -478,6 +506,7 @@ inspectionTestResult = [$(inspectTest $ mkObligation 'cdcl (NoUseOf
   , 'GrowVec.swap
   , 'GrowVec.borrow
   , 'GrowVec.write
+  , 'GrowVec.tail
   , 'borrowClause
   , 'learnedClauseCount
   , 'addLearnedClause
