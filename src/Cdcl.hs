@@ -1,8 +1,8 @@
 {-# LANGUAGE RecordWildCards, TemplateHaskell #-}
 {-# OPTIONS_GHC -fplugin=Test.Inspection.Plugin #-}
-module Cdcl (cdcl, cdclRup, inspectionTestResult, resolve) where
+module Cdcl (cdcl, cdclRup, inspectionTestResult) where
 
-import Data.List (sortOn, sort)
+import Data.List (sortOn, nub)
 import Control.Monad.ST
 import Data.STRef
 import Control.Monad
@@ -10,7 +10,6 @@ import Data.Primitive.PrimVar
 import Data.Primitive.Types
 import Control.Monad.Primitive
 import qualified Data.Vector.Unboxed.Mutable as VUM
-import qualified Data.Set as S
 import qualified Data.IntSet as IS
 import Test.Inspection
 import Data.Bits (countLeadingZeros, finiteBitSize, shiftL)
@@ -78,7 +77,7 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise
       watches <- buildWatches nVars db
       -- variable -> -1, 0, 1.
       assignment <- newVarMap nVars 0
-      varLevel <- newVarMap nVars 0
+      varLevel <- newVarMap nVars (0::Level)
       varReason <- newVarMap nVars noClause
       -- index into the trail, pointing at the next literal to propagate
       (queueHeadRef :: PrimVar s Int) <- newPrimVar (0::Int)
@@ -277,43 +276,6 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise
 
         decayActivity = modifyPrimVar incRef (/0.95)
 
-        analysisOld c = do
-          currentLevel <- GrowVec.height stack
-          let annotate = VUM.foldM' annotateLitLevel S.empty
-              annotateLitLevel set lit = do
-                level <- readVarMap varLevel (var lit)
-                return $ S.insert (level, lit) set
-              is1UIP workingClause =
-                case S.toDescList workingClause of
-                  [_] -> True
-                  (l1, _):(l2, _):_ -> l2 < l1
-                  _ -> False
-              loop :: Int -> S.Set (Level, Lit) -> ST s (S.Set (Level, Lit))
-              loop n workingClause
-                  | n < 0 = error "ran off the trail"
-                  | is1UIP workingClause = return workingClause
-                  | otherwise = do
-                     lit <- GrowVec.read trail n
-                     if S.member (currentLevel, neg lit) workingClause
-                        then do
-                          reason <- readVarMap varReason (var lit)
-                          assert "got decision variable in analysis" $ reason /= noClause
-                          clause <- borrowClause db reason
-                          annotatedClause <- annotate clause
-                          loop (n - 1) $ resolve (currentLevel, lit) workingClause annotatedClause
-                        else
-                          loop (n - 1) workingClause
-
-          clause <- borrowClause db c
-          trailHeight <- GrowVec.height trail
-          workingClause <- S.toDescList <$> (loop (trailHeight - 1) =<< annotate clause)
-          let noLevelZero = takeWhile ((/=0) . fst) workingClause
-              lbd = S.size $ S.fromList $ map fst noLevelZero
-              learned = map snd noLevelZero
-          return $ case workingClause of
-                     (_, _):(l2, _):_ -> (l2, learned, lbd)
-                     _ -> (0, learned, lbd)
-
         analysis conflict = {-# SCC "analysis" #-} do
           -- Start with the conflict clause. While it contains more than one literal
           -- from the current decision level, take the most recently assigned of them
@@ -384,20 +346,30 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise
 
           when debug $ do
             checkSeen
-            checkConflictAnalysis conflict backjump lbd
+            checkLearnedClause backjump lbd
 
           return (backjump, lbd)
 
-        checkConflictAnalysis conflict backjump lbd = do
+        checkLearnedClause backjump lbd = do
           learned <- GrowVec.toList learnedBuffer
-          (backjump', learned', lbd') <- analysisOld conflict
-          assert ("algorithms match", backjump, backjump', lbd, lbd') $
-            backjump == backjump' && lbd == lbd'
-          assert ("uip matches exactly", learned, learned') $ take 1 learned == take 1 learned'
-          assert ("clauses are the same", learned, learned') $ sort learned == sort learned'
+          currentLevel <- GrowVec.height stack
+          levels <- mapM (readVarMap varLevel . var) learned
+          case levels of
+            [] -> assert "Learned clause cannot be empty" False
+            x:xs -> assert ("First literal is only at current level", learned, levels)
+                      $ x == currentLevel && currentLevel `notElem` xs
+          assert ("No level-0 in learned clause", learned, levels) $ 0 `notElem` levels
+          assert ("Backjump is highest level in the tail", backjump, levels) $
+            backjump == maximum (0:drop 1 levels)
           when (length learned >= 2) $ do
-            expectedBackjump <- readVarMap varLevel $ var (learned !! 1)
-            assert "2nd lit is backjump" $ expectedBackjump == backjump
+            assert ("2nd lit is backjump", backjump, levels) $ levels !! 1 == backjump
+          forM_ learned $ \lit -> do
+            val <- literalValue lit
+            assert ("Every learned literal is false", lit, val) $ val == -1
+          assert ("LBD is the number of distinct levels", levels) $
+            lbd == length (nub levels)
+          assert ("No duplicates in learned clause", learned) $
+            length learned == length (nub (map var learned))
 
         search = do
           conflict <- propagate
@@ -481,10 +453,6 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise
       if null unitConflicts
         then search
         else emitRup (return []) >> return Nothing
-
-resolve :: (Level, Lit) -> S.Set (Level, Lit) -> S.Set (Level, Lit) -> S.Set (Level, Lit)
-resolve on@(level, lit) working with = S.delete on $ S.delete on' $ S.union working with
-  where on' = (level, neg lit)
 
 assert :: (HasCallStack, Show a, Monad m) => a -> Bool -> m ()
 assert reason cond = unless cond (error $ show reason)
