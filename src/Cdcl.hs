@@ -113,51 +113,59 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise
           GrowVec.push trail lit
 
         falsifyWatches :: Lit -> ST s ClauseIdx
-        falsifyWatches p = {-# SCC falsifyWatches #-} do
+        falsifyWatches falseLit = {-# SCC falsifyWatches #-} do
           conflictRef <- newPrimVar noClause
           let
+            noReplacement = -1
+            keepWatch = True
+            dropWatch = False
+            -- Return the index (or noReplacement) of a true or unassigned
+            -- literal to replace falseLit
             findReplacement clause = do
-              let loop idx | idx == VUM.length clause = return Nothing
+              let loop idx | idx == VUM.length clause = return noReplacement
                            | otherwise = do
                                litVal <- literalValue =<< VUM.read clause idx
                                if litVal == -1
                                  then loop $ idx + 1
-                                 else return $ Just idx
+                                 else return idx
               loop 2
+            -- c watches falseLit, and falseLit is now false.
+            -- If the other watch is true, c keeps watching falseLit.
+            -- If another literal of c is not false, that literal replaces
+            -- falseLit as a watch.
+            -- If the other watch is unassigned, c is unit and assigns it.
+            -- If the other watch is false, c is the conflict.
+            -- The other watch is moved to slot 0. A reason clause must have
+            -- its implied literal first.
             visitClause :: ClauseIdx -> ST s Bool
             visitClause c = do
               clause <- borrowClause db c
               first <- VUM.read clause 0
-              when (first == p) $ VUM.swap clause 0 1
+              when (first == falseLit) $ VUM.swap clause 0 1
               otherLit <- VUM.read clause 0
               otherVal <- literalValue otherLit
-              if otherVal == 1
-                then
-                  return True
-                else
-                  do
-                    replacement <- findReplacement clause
-                    case replacement of
-                      Just i -> do
-                        newWatch <- VUM.read clause i
-                        GrowVec.push (watches `atLit` newWatch) c
-                        VUM.swap clause i 1
-                        return False
-                      Nothing | otherVal == 0 -> do
-                        assign otherLit c
-                        return True
-                      Nothing | otherVal == -1 -> do
-                        writePrimVar conflictRef c
-                        return True
-                      _ -> assert "unknown assignment?" False >> return False
+              if otherVal == 1 then
+                return keepWatch
+              else do
+                replacement <- findReplacement clause
+                if replacement == noReplacement then do
+                  if otherVal == 0
+                    then assign otherLit c  -- c is now unit
+                    else writePrimVar conflictRef c
+                  return keepWatch
+                else do
+                  newWatch <- VUM.read clause replacement
+                  GrowVec.push (watches `atLit` newWatch) c
+                  VUM.swap clause replacement 1
+                  return dropWatch
             walk :: ClauseIdx -> ST s Bool
             walk c = do
               conflict <- readPrimVar conflictRef
               if conflict == noClause
                 then visitClause c
-                else return True
+                else return keepWatch
 
-          GrowVec.filterM walk (watches `atLit` p)
+          GrowVec.filterM walk (watches `atLit` falseLit)
           readPrimVar conflictRef
 
         checkReasonInvariant :: ClauseIdx -> ST s ()
