@@ -13,13 +13,16 @@ import qualified Data.Vector.Generic.Mutable as VGM
 import qualified Data.Vector.Strict as V
 import qualified Data.Vector.Unboxed as VU
 import qualified Data.Vector.Unboxed.Mutable as VUM
+import Data.Bits
 
 -- A variable is a positive Int.
 newtype Var = Var Int deriving newtype (Eq, Ord, Show)
 
--- A literal is a nonzero Int, as in DIMACS: v is the variable v, -v is its
--- negation.
-newtype Lit = Lit Int deriving newtype (Eq, Ord, Show)
+-- A literal is stored as 2*v for positive and 2*v+1 for negative.
+newtype Lit = Lit Int deriving newtype (Eq, Ord)
+
+instance Show Lit where
+  show l = show $ toDimacs l
 
 newtype instance VU.MVector s Lit = MV_Lit (VU.MVector s Int)
 newtype instance VU.Vector    Lit = V_Lit  (VU.Vector Int)
@@ -36,31 +39,31 @@ instance VU.Unbox Var
 
 {-# INLINE fromDimacs #-}
 fromDimacs :: Int -> Lit
-fromDimacs = Lit
+fromDimacs l = Lit (if l > 0 then 2 * l else 2 * (-l) + 1)
 
 {-# INLINE toDimacs #-}
 toDimacs :: Lit -> Int
-toDimacs (Lit l) = l
+toDimacs (Lit l) = if even l then l `quot` 2 else negate (l `quot` 2)
 
 {-# INLINE var #-}
 var :: Lit -> Var
-var (Lit l) = Var (abs l)
+var (Lit l) = Var (l `unsafeShiftR` 1)
 
 {-# INLINE neg #-}
 neg :: Lit -> Lit
-neg (Lit l) = Lit (negate l)
+neg (Lit l) = Lit (l `xor` 1)
 
 -- 1 for a positive literal, -1 for a negative one.
 {-# INLINE sign #-}
 sign :: Lit -> Int
-sign (Lit l) = signum l
+sign (Lit l) = 1 - 2 * (l .&. 1)
 
 {-# INLINE positive #-}
 positive :: Var -> Lit
-positive (Var v) = Lit v
+positive (Var v) = Lit (2 * v)
 
 withSign :: Var -> Int -> Lit
-withSign (Var v) s = Lit (s * v)
+withSign (Var v) s = Lit (2 * v + ((1 - s) `unsafeShiftR` 1))
 
 -- A mutable array with one element per variable.
 newtype VarMap s a = VarMap (VUM.MVector s a)
@@ -105,7 +108,7 @@ atLit (LitMap vec) lit = vec V.! litIndex lit
 
 {-# INLINE litIndex #-}
 litIndex :: Lit -> Int
-litIndex (Lit l) = if l > 0 then 2 * l else 2 * (-l) + 1
+litIndex (Lit l) = l
 
 {-# INLINE foldLitsM' #-}
 foldLitsM' :: (Monad m, VUM.Unbox a) => (a -> b -> m a) -> a -> LitMap b -> m a
