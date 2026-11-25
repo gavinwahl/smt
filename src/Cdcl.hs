@@ -298,6 +298,7 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise
                   isSeen <- readVarMap seen (var lit)
                   unless (level == 0 || isSeen) $ do
                     writeVarMap seen (var lit) True
+                    bumpActivity lit
                     if level == currentLevel
                        then modifyPrimVar currentCount (1+)
                        else do
@@ -318,7 +319,6 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise
                    then return lit
                    else do
                       reason <- readVarMap varReason (var lit)
-                      bumpActivity lit
                       assert "got decision variable in analysis" $ reason /= noClause
                       mergeClause =<< borrowClause db reason
                       writeVarMap seen (var lit) False
@@ -343,7 +343,6 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise
           GrowVec.push learnedBuffer $ fromDimacs 0  -- save space for asserting literal
 
           clause <- borrowClause db conflict
-          VUM.forM_ clause bumpActivity
           mergeClause clause  -- start learnedBuffer with the conflict clause
           trailHeight <- GrowVec.height trail
           uip <- loop (trailHeight - 1)  -- resolve down the trail
