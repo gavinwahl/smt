@@ -75,7 +75,7 @@ toList stack = do
   VUM.foldr (:) [] =<< borrow stack
 
 {-# INLINE read #-}
-read :: (PrimMonad m, VUM.Unbox a) => GrowVec (PrimState m) a -> Int -> m a
+read :: (HasCallStack, PrimMonad m, VUM.Unbox a) => GrowVec (PrimState m) a -> Int -> m a
 read stack idx = do
   live <- borrow stack
   VUM.read live idx

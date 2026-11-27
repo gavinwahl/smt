@@ -16,6 +16,7 @@ import Control.Monad
 import Data.List (nub)
 import Data.Maybe
 import Data.Primitive.Types
+import Data.Primitive.PrimVar
 import Data.Int
 
 import Lits
@@ -37,6 +38,7 @@ data ClauseDB s = ClauseDB
   { literals :: !(GrowVec.GrowVec s Lit)
   , starts :: !(GrowVec.GrowVec s Int)
   , originalClauseCount :: !Int
+  , clauseCountRef :: !(PrimVar s Int)
     -- either LBD score or -1 for deleted
   , lbds :: !(GrowVec.GrowVec s Int32)
   }
@@ -48,6 +50,7 @@ buildClauseDb formula = do
         originalClauseCount = VU.length startsVec - 1
     starts <- GrowVec.fromVec startsVec
     lbds <- GrowVec.replicate originalClauseCount 0
+    clauseCountRef <- newPrimVar originalClauseCount
     return ClauseDB { .. }
   where
     -- Remove repeated literals because the watched literals must be different.
@@ -57,7 +60,7 @@ buildClauseDb formula = do
 
 {-# INLINE getClauseCount #-}
 getClauseCount :: (PrimMonad m) => ClauseDB (PrimState m) -> m Int
-getClauseCount db = subtract 1 <$> GrowVec.height (starts db)
+getClauseCount db = readPrimVar (clauseCountRef db)
 
 findUnitClauses :: (PrimMonad m) => ClauseDB (PrimState m) -> m [(ClauseIdx, Lit)]
 findUnitClauses db = do
@@ -73,9 +76,9 @@ findUnitClauses db = do
 
 clauseDbToList :: (PrimMonad m) => ClauseDB (PrimState m) -> m [[Lit]]
 clauseDbToList db = do
-  n <- getClauseCount db
-  forM [0..n-1] $ \c -> do
-    clause <- borrowClause db (ClauseIdx c)
+  liveIndices <- liveClauses db
+  forM liveIndices $ \c -> do
+    clause <- borrowClause db c
     VUM.foldr' (:) [] clause
 
 -- may not be retained across addClause
@@ -89,21 +92,24 @@ borrowClause db (ClauseIdx idx) = do
 
 {-# INLINE addLearnedClause #-}
 addLearnedClause :: PrimMonad m => ClauseDB (PrimState m) -> GrowVec.GrowVec (PrimState m) Lit -> Int -> m ClauseIdx
-addLearnedClause db@ClauseDB { .. } clause lbd =  do
+addLearnedClause ClauseDB { .. } clause lbd =  do
   clauseLen <- GrowVec.height clause
   space <- GrowVec.extend literals clauseLen
   clauseVec <- GrowVec.borrow clause
   VUM.copy space clauseVec
-  count <- getClauseCount db
+  count <- subtract 1 <$> GrowVec.height starts
   end <- GrowVec.read starts count
   GrowVec.push starts (end + clauseLen)
   GrowVec.push lbds (fromIntegral lbd)
+  modifyPrimVar clauseCountRef (+1)
   return (ClauseIdx count)
 
 {-# INLINE deleteClause #-}
 deleteClause :: (PrimMonad m) => ClauseDB (PrimState m) -> ClauseIdx -> m ()
 deleteClause db (ClauseIdx i) = do
   GrowVec.write (lbds db) i (-1)
+  modifyPrimVar (clauseCountRef db) (subtract 1)
+
 
 {-# INLINE learnedClauseCount #-}
 learnedClauseCount :: (PrimMonad m) => ClauseDB (PrimState m) -> m Int
@@ -120,14 +126,13 @@ isClauseDeleted db (ClauseIdx i) = do
 {-# INLINE liveClauses #-}
 liveClauses :: (PrimMonad m) => ClauseDB (PrimState m) -> m [ClauseIdx]
 liveClauses db = do
-  count <- getClauseCount db
+  count <- subtract 1 <$> GrowVec.height (starts db)
   filterM (fmap not . isClauseDeleted db) (map ClauseIdx [0..count-1])
 
 {-# INLINE learnedClauseInfo #-}
 learnedClauseInfo :: (PrimMonad m) => ClauseDB (PrimState m) -> m [(ClauseIdx, Int, Int)]
 learnedClauseInfo db = do
-  count <- getClauseCount db
-  liveIndices <- filterM (fmap not . isClauseDeleted db) (map ClauseIdx [originalClauseCount db..count-1])
+  liveIndices <- filter (\(ClauseIdx i) -> i >= originalClauseCount db) <$> liveClauses db
   forM liveIndices $ \i -> do
     lbd <- GrowVec.read (lbds db) (extractClauseIdx i)
     clause <- borrowClause db i

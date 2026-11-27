@@ -85,15 +85,17 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise
       (stack :: GrowVec.GrowVec s Int) <- GrowVec.new 10
       activity <- newVarMap nVars 0.0
       incRef :: PrimVar s Double <- newPrimVar 1
-      restartBudgetRef <- newPrimVar (100::Int)
-      restartsRef <- newPrimVar (0::Int)
       phases <- newVarMap nVars (-1::Int)
-      pruneIntervalRef <- newPrimVar firstPrune
-      nextPruneAtRef <- newPrimVar firstPrune
       varheap <- VarHeap.new nVars activity
       seen <- newVarMap nVars False
       learnedBuffer <- GrowVec.new 10
       removedBuffer <- GrowVec.new 10
+
+      conflictCountRef <- newPrimVar (0::Int)
+      restartsRef <- newPrimVar (0::Int)
+      nextRestartAtRef <- newPrimVar (100::Int)
+      prunesRef <- newPrimVar (0::Int)
+      nextPruneAtRef <- newPrimVar firstPrune
 
       let
         literalValue :: Lit -> ST s Int
@@ -414,7 +416,7 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise
           when debug $ checkReasonInvariant conflict
           if conflict /= noClause
              then do
-               modifyPrimVar restartBudgetRef (subtract 1)
+               modifyPrimVar conflictCountRef (+1)
                level <- GrowVec.height stack
                if level == 0
                  then do
@@ -435,8 +437,9 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise
                   assign asserting learnedClauseIdx
                   search
             else do
-              budget <- readPrimVar restartBudgetRef
-              when (budget <= 0) restart
+              nextRestart <- readPrimVar nextRestartAtRef
+              conflicts <- readPrimVar conflictCountRef
+              when (conflicts >= nextRestart) restart
               when debug checkWatchesInvariant
               nextBranch <- chooseNextBranch
               case nextBranch of
@@ -452,16 +455,16 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise
 
         restart = do
           restarts <- modifyAndReadPrimVar restartsRef (1+)
-          writePrimVar restartBudgetRef (100 * lubyAt restarts)
+          conflicts <- readPrimVar conflictCountRef
+          writePrimVar nextRestartAtRef (conflicts + 100 * lubyAt restarts)
           undoTo 0
-          count <- learnedClauseCount db
-          threshold <- readPrimVar nextPruneAtRef
-          when (count > threshold) pruneLearned
+          nextPrune <- readPrimVar nextPruneAtRef
+          when (conflicts > nextPrune) pruneLearned
           when debug checkVarHeap
 
         pruneLearned = do
-          interval <- modifyAndReadPrimVar pruneIntervalRef (+pruneRaise)
-          modifyPrimVar nextPruneAtRef (+interval)
+          prunes <- modifyAndReadPrimVar prunesRef (+1)
+          modifyPrimVar nextPruneAtRef (+ (firstPrune + pruneRaise * prunes))
           learned <- learnedClauseInfo db
           let atRisk = filter (\(_, score, len) -> score > 2 && len > 2) learned
               remove = take (length atRisk `div` 2) $ sortOn (\(_, score, _) -> Down score) atRisk
