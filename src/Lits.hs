@@ -1,10 +1,10 @@
-{-# LANGUAGE DerivingStrategies, TypeFamilies #-}
+{-# LANGUAGE DerivingVia, TypeFamilies #-}
 
 module Lits (
   Lit, Var, fromDimacs, toDimacs, var, neg, sign, positive,
   VarMap, newVarMap, readVarMap, writeVarMap, modifyVarMap,
   LitMap, newLitMap, atLit, allVars, ifoldVarsM', foldLitsM',
-  litMapToList, withSign, varMapToList, forLitsM_
+  litMapToList, withSign, varMapToList, forLitsM_, litValue
 ) where
 
 import Control.Monad.ST
@@ -13,28 +13,44 @@ import qualified Data.Vector.Generic.Mutable as VGM
 import qualified Data.Vector.Strict as V
 import qualified Data.Vector.Unboxed as VU
 import qualified Data.Vector.Unboxed.Mutable as VUM
+import Data.Int
 import Data.Bits
 
 -- A variable is a positive Int.
-newtype Var = Var Int deriving newtype (Eq, Ord, Show)
+newtype Var = Var Int
+  deriving newtype (Eq, Ord, Show)
+  deriving (VU.Unbox, VGM.MVector VU.MVector, VG.Vector VU.Vector)
+    via VU.As Var Int32
 
 -- A literal is stored as 2*v for positive and 2*v+1 for negative.
-newtype Lit = Lit Int deriving newtype (Eq, Ord)
+newtype Lit = Lit Int
+  deriving newtype (Eq, Ord)
+  deriving (VU.Unbox, VGM.MVector VU.MVector, VG.Vector VU.Vector)
+    via VU.As Lit Int32
 
 instance Show Lit where
   show l = show $ toDimacs l
 
-newtype instance VU.MVector s Lit = MV_Lit (VU.MVector s Int)
-newtype instance VU.Vector    Lit = V_Lit  (VU.Vector Int)
-deriving newtype instance VGM.MVector VU.MVector Lit
-deriving newtype instance VG.Vector   VU.Vector  Lit
-instance VU.Unbox Lit
+-- These are unboxed and stored as Int32 for memory/cache efficiency, but left
+-- as Int for handling because GHC narrows/widens Int32 to Int for any
+-- operation on them.
+instance VU.IsoUnbox Lit Int32 where
+  {-# INLINE toURepr #-}
+  toURepr (Lit l) = fromIntegral l
+  {-# INLINE fromURepr #-}
+  fromURepr l = Lit $ fromIntegral l
 
-newtype instance VU.MVector s Var = MV_Var (VU.MVector s Int)
-newtype instance VU.Vector    Var = V_Var  (VU.Vector Int)
-deriving newtype instance VGM.MVector VU.MVector Var
-deriving newtype instance VG.Vector   VU.Vector  Var
-instance VU.Unbox Var
+instance VU.IsoUnbox Var Int32 where
+  {-# INLINE toURepr #-}
+  toURepr (Var v) = fromIntegral v
+  {-# INLINE fromURepr #-}
+  fromURepr v = Var $ fromIntegral v
+
+newtype instance VU.MVector s Lit = MV_Lit (VU.MVector s Int32)
+newtype instance VU.Vector    Lit = V_Lit  (VU.Vector Int32)
+
+newtype instance VU.MVector s Var = MV_Var (VU.MVector s Int32)
+newtype instance VU.Vector    Var = V_Var  (VU.Vector Int32)
 
 
 {-# INLINE fromDimacs #-}
@@ -64,6 +80,12 @@ positive (Var v) = Lit (2 * v)
 
 withSign :: Var -> Int -> Lit
 withSign (Var v) s = Lit (2 * v + ((1 - s) `unsafeShiftR` 1))
+
+-- The value of a literal whose variable has value v (-1, 0, 1).
+{-# INLINE litValue #-}
+litValue :: Lit -> Int -> Int
+litValue (Lit l) v = (v `xor` mask) - mask
+  where mask = negate (l .&. 1)   -- 0 for a positive literal, -1 for a negative one
 
 -- A mutable array with one element per variable.
 newtype VarMap s a = VarMap (VUM.MVector s a)

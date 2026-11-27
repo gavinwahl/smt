@@ -99,7 +99,7 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise
         literalValue :: Lit -> ST s Int
         literalValue l = do
           val <- readVarMap assignment (var l)
-          return $ sign l * val
+          return $ litValue l val
         {-# INLINE literalValue #-}
 
         assign :: Lit -> ClauseIdx -> ST s ()

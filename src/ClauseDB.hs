@@ -16,6 +16,7 @@ import Control.Monad
 import Data.List (nub)
 import Data.Maybe
 import Data.Primitive.Types
+import Data.Int
 
 import Lits
 
@@ -37,7 +38,7 @@ data ClauseDB s = ClauseDB
   , starts :: !(GrowVec.GrowVec s Int)
   , originalClauseCount :: !Int
     -- either LBD score or -1 for deleted
-  , lbds :: !(GrowVec.GrowVec s Int)
+  , lbds :: !(GrowVec.GrowVec s Int32)
   }
 
 buildClauseDb :: (PrimMonad m) => [[Lit]] -> m (ClauseDB (PrimState m))
@@ -96,7 +97,7 @@ addLearnedClause db@ClauseDB { .. } clause lbd =  do
   count <- getClauseCount db
   end <- GrowVec.read starts count
   GrowVec.push starts (end + clauseLen)
-  GrowVec.push lbds lbd
+  GrowVec.push lbds (fromIntegral lbd)
   return (ClauseIdx count)
 
 {-# INLINE deleteClause #-}
@@ -130,4 +131,4 @@ learnedClauseInfo db = do
   forM liveIndices $ \i -> do
     lbd <- GrowVec.read (lbds db) (extractClauseIdx i)
     clause <- borrowClause db i
-    return (i, lbd, VUM.length clause)
+    return (i, fromIntegral lbd, VUM.length clause)
