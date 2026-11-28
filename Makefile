@@ -31,15 +31,17 @@ prof-test:
 
 # make bench              the quick tier
 # make bench TIER=long    the long tier
-# Prints each file's time, its speedup over the saved baseline, and how many
-# times slower than minisat it is.
+# Prints each file's time, its speedup over the saved baseline, how many
+# times slower than minisat it is, its peak resident memory, and counters
+# from perf.
 TIER = quick
 
 bench:
 	cabal build -v0 exe:sat
 	bench/run.sh $$(cabal list-bin exe:sat) $(TIER)
 
-# Makes this run the baseline that later runs are compared with.
+# Makes this run the baseline that later runs on this machine are compared
+# with.
 bench-save:
 	cabal build -v0 exe:sat
 	bench/run.sh $$(cabal list-bin exe:sat) $(TIER) save
