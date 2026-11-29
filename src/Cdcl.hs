@@ -7,27 +7,24 @@ import Control.Monad.ST
 import Data.STRef
 import Control.Monad
 import Data.Primitive.PrimVar
-import Data.Primitive.Types
 import Control.Monad.Primitive
 import qualified Data.Vector.Unboxed.Mutable as VUM
 import qualified Data.IntSet as IS
 import Test.Inspection
 import Data.Bits (countLeadingZeros, finiteBitSize, shiftL)
 import Data.Ord
-import GHC.Stack
 
 import qualified GrowVec
 import Lits
 import ClauseDB
 import qualified VarHeap
+import Utils
 
 
 buildWatches :: (PrimMonad m) => Int -> ClauseDB (PrimState m) -> m (LitMap (GrowVec.GrowVec (PrimState m) ClauseIdx))
 buildWatches nVars db = do
   watches <- newLitMap nVars (GrowVec.new @_ @ClauseIdx 3)
-  liveIndices <- liveClauses db
-  forM_ liveIndices $ \c -> do
-    clause <- borrowClause db c
+  forClausesM_ db $ \c _ clause ->
     when (VUM.length clause >= 2) $ do
       lit1 <- VUM.unsafeRead clause 0
       lit2 <- VUM.unsafeRead clause 1
@@ -44,14 +41,6 @@ lubyAt i
     -- k is the smallest integer such that 2^k - 1 >= i
     k    = finiteBitSize i - countLeadingZeros i
     full = (1 `shiftL` k) - 1
-
-{-# INLINE modifyAndReadPrimVar #-}
-modifyAndReadPrimVar :: (Prim a, PrimMonad m) => PrimVar (PrimState m) a -> (a -> a) -> m a
-modifyAndReadPrimVar ref f = do
-  x <- readPrimVar ref
-  let newVal = f x
-  writePrimVar ref newVal
-  return newVal
 
 type Level = Int
 
@@ -200,10 +189,8 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise
 
         checkWatchesInvariant :: ST s ()
         checkWatchesInvariant = do
-          liveIndices <- liveClauses db
           size2ClauseCountRef <- newPrimVar (0::Int)
-          forM_ liveIndices $ \c -> do
-            clause <- borrowClause db c
+          forClausesM_ db $ \c _ clause ->
             when (VUM.length clause >= 2) $ do
               modifyPrimVar size2ClauseCountRef (+1)
               lit1 <- VUM.read clause 0
@@ -462,12 +449,13 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise
           when (conflicts > nextPrune) pruneLearned
           when debug checkVarHeap
 
-        pruneLearned = do
+        pruneLearned = {-# SCC "pruneLearned" #-} do
           prunes <- modifyAndReadPrimVar prunesRef (+1)
           modifyPrimVar nextPruneAtRef (+ (firstPrune + pruneRaise * prunes))
-          learned <- learnedClauseInfo db
+          learned <- learnedClauses db
           let atRisk = filter (\(_, score, len) -> score > 2 && len > 2) learned
-              remove = take (length atRisk `div` 2) $ sortOn (\(_, score, _) -> Down score) atRisk
+              -- keep lowest LBDs, with newer clauses (implied through higher indexes) as a tiebreak
+              remove = take (length atRisk `div` 2) $ sortOn (\(i, score, _) -> (Down score, i)) atRisk
           forM_ remove $ \(i, _, _) -> deleteClause db i
           forLitsM_ watches $ \watch -> do
             GrowVec.filterM (fmap not . isClauseDeleted db) watch
@@ -495,20 +483,6 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise
         then search
         else emitRup (return []) >> return Nothing
 
-assert :: (HasCallStack, Show a, Monad m) => a -> Bool -> m ()
-assert reason cond = unless cond (error $ show reason)
-
-{-# INLINE vectorAllM #-}
-vectorAllM :: (PrimMonad m, VUM.Unbox a) => (a -> m Bool) -> VUM.MVector (PrimState m) a -> m Bool
-vectorAllM predicate vector = loop (VUM.length vector)
-  where
-    loop 0 = return True
-    loop n = do
-      satisfied <- predicate =<< VUM.read vector (n - 1)
-      if satisfied
-        then loop (n - 1)
-        else return False
-
 inspectionTestResult :: [Result]
 inspectionTestResult = [$(inspectTest $ mkObligation 'cdcl (NoUseOf
   -- these must be inlined
@@ -528,6 +502,5 @@ inspectionTestResult = [$(inspectTest $ mkObligation 'cdcl (NoUseOf
   , 'GrowVec.write
   , 'GrowVec.tail
   , 'borrowClause
-  , 'learnedClauseCount
-  , 'addLearnedClause
+  , 'forClausesM_
   ]))]

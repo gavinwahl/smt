@@ -1,10 +1,10 @@
 {-# LANGUAGE DerivingVia, TypeFamilies #-}
 
 module Lits (
-  Lit, Var, fromDimacs, toDimacs, var, neg, sign, positive,
-  VarMap, newVarMap, readVarMap, writeVarMap, modifyVarMap,
-  LitMap, newLitMap, atLit, allVars, ifoldVarsM', foldLitsM',
-  litMapToList, withSign, varMapToList, forLitsM_, litValue
+  Lit, Var, fromDimacs, toDimacs, var, neg, sign, positive, VarMap, newVarMap,
+  readVarMap, writeVarMap, modifyVarMap, LitMap, newLitMap, atLit, allVars,
+  ifoldVarsM', foldLitsM', litMapToList, withSign, varMapToList, forLitsM_,
+  litValue, VU.MVector(MV_Lit)
 ) where
 
 import Control.Monad.ST

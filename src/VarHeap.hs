@@ -7,9 +7,10 @@ import qualified Data.Vector.Unboxed.Mutable as VUM
 import Control.Monad.ST
 import Data.Primitive.PrimVar
 import Control.Monad
-import GHC.Stack
 
+import Utils
 import Lits hiding (var)
+
 
 data VarHeap s = VarHeap
   { heap:: !(VUM.MVector s Var)
@@ -118,20 +119,17 @@ heapCheck h@VarHeap {..} = do
   forM_ [1..sz-1] $ \index -> do
     score <- getScore h index
     parentScore <- getScore h (parentIndex index)
-    assert (score <= parentScore) "Parent score must be greater than or equal to its children"
+    assert "Parent score must be greater than or equal to its children" $ score <= parentScore
     p <- VUM.read heap index
     pos <- readVarMap positions p
-    assert (pos == index) ("positions[heap[index]] == index", pos, index)
+    assert ("positions[heap[index]] == index", pos, index) $ pos == index
 
   forM_ (allVars $ VUM.length heap) $ \var -> do
     index <- readVarMap positions var
     when (index /= absent) $ do
-      assert (index < sz) "Var goes off the end"
+      assert "Var goes off the end" $ index < sz
       heapVar <- VUM.read heap index
-      assert (heapVar == var) ("heap[positions[var]] == var", heapVar, var)
+      assert ("heap[positions[var]] == var", heapVar, var) $ heapVar == var
 
 absent :: Int
 absent = -1
-
-assert :: (HasCallStack, Show a, Monad m) => Bool -> a -> m ()
-assert cond reason = unless cond (error $ show reason)

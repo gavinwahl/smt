@@ -19,6 +19,7 @@ import Circuit ((.+), (.==))
 import qualified CdclSpec
 import qualified GrowVecSpec
 import qualified VarHeapSpec
+import qualified ClauseDBSpec
 
 
 variablePool :: Gen String
@@ -73,6 +74,7 @@ main = hspec $ do
   describe "CDCL" CdclSpec.spec
   describe "GrowVec" GrowVecSpec.spec
   describe "VarHeap" VarHeapSpec.spec
+  describe "ClauseDB" ClauseDBSpec.spec
 
   describe "eval" $ do
     it "var" $ do
