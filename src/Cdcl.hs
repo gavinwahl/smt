@@ -32,6 +32,16 @@ buildWatches nVars db = do
       GrowVec.push (watches `atLit` lit2) c
   return watches
 
+replaceWatch :: (PrimMonad m) => ClauseIdx -> ClauseIdx -> GrowVec.GrowVec (PrimState m) ClauseIdx -> m ()
+replaceWatch old new watches = loop 0 =<< GrowVec.height watches
+  where loop n len
+          | n == len = error "replaced clause not found"
+          | otherwise = do
+              val <- GrowVec.read watches n
+              if val == old
+                 then GrowVec.write watches n new
+                 else loop (n + 1) len
+
 lubyAt :: Int -> Int
 lubyAt i
   | i <= 0    = error "Index must be >= 1"
@@ -45,7 +55,7 @@ lubyAt i
 type Level = Int
 
 cdcl :: Int -> [[Int]] -> Maybe [Int]
-cdcl nVars formula = runST $ cdclCore nVars formula False (const $ return ()) 2000 300
+cdcl nVars formula = runST $ cdclCore nVars formula False (const $ return ()) 2000 300 0.2
 
 cdclRup :: Int -> [[Int]] -> ([[Int]], Maybe [Int])
 cdclRup nVars formula = runST $ do
@@ -53,13 +63,13 @@ cdclRup nVars formula = runST $ do
   let emitRup getClause = do
         clause <- getClause
         modifySTRef' rupCollector (clause:)
-  model <- cdclCore nVars formula True emitRup 5 10
+  model <- cdclCore nVars formula True emitRup 5 10 0.1
   rup <- readSTRef rupCollector
   return (reverse rup, model)
 
 {-# INLINE cdclCore #-}
-cdclCore :: Int -> [[Int]] -> Bool -> (ST s [Int] -> ST s ()) -> Int -> Int -> ST s (Maybe [Int])
-cdclCore nVars formula debug emitRup firstPrune pruneRaise
+cdclCore :: Int -> [[Int]] -> Bool -> (ST s [Int] -> ST s ()) -> Int -> Int -> Double -> ST s (Maybe [Int])
+cdclCore nVars formula debug emitRup firstPrune pruneRaise maxGarbage
   | any null formula = emitRup (return []) >> return Nothing
   | otherwise = do
       db <- buildClauseDb (map (map fromDimacs) formula)
@@ -177,7 +187,7 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise
             level <- readVarMap varLevel (var lit)
             countVal <- readPrimVar counter
             assert ("level must match" ++ show level ++ ":" ++ show countVal) (level == countVal)
-            when (reason /= noClause) $ do
+            when (reason /= noClause && reason /= clauseGone) $ do
               deleted <- isClauseDeleted db reason
               unless deleted $ do
                 clause <- borrowClause db reason
@@ -459,6 +469,20 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise
           forM_ remove $ \(i, _, _) -> deleteClause db i
           forLitsM_ watches $ \watch -> do
             GrowVec.filterM (fmap not . isClauseDeleted db) watch
+          garbage <- garbageFrac db
+          when (garbage >= maxGarbage) $ do
+            GrowVec.forM_ trail $ \lit -> do
+              level <- readVarMap varLevel (var lit)
+              assert "Level must be 0 when compacting" $ level == 0
+              writeVarMap varReason (var lit) clauseGone
+            compactDb db clauseMoved
+
+        clauseMoved old new clauseSlice = do
+          when (VUM.length clauseSlice >= 2) $ do
+            watchedLit1 <- VUM.read clauseSlice 0
+            watchedLit2 <- VUM.read clauseSlice 1
+            replaceWatch old new (watches `atLit` watchedLit1)
+            replaceWatch old new (watches `atLit` watchedLit2)
 
         chooseNextBranch = {-# SCC "chooseNextBranch" #-} do
           popped <- VarHeap.pop varheap

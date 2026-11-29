@@ -13,15 +13,18 @@ import Lits
 
 data DBOp = AddClause [Int]
           | DeleteClause Int
+          | CompactDb
     deriving (Show)
 
 instance Arbitrary DBOp where
     arbitrary = frequency [
-        (3, AddClause . map getNonZero <$> arbitrary),
-        (1, DeleteClause . getNonNegative <$> arbitrary)
+        (9, AddClause . map getNonZero <$> arbitrary),
+        (3, DeleteClause . getNonNegative <$> arbitrary),
+        (1, return CompactDb)
       ]
     shrink (AddClause lits) = AddClause . map getNonZero <$> shrink (map NonZero lits)
     shrink (DeleteClause i) = DeleteClause . getNonNegative <$> shrink (NonNegative i)
+    shrink _ = []
 
 clauseIdxs :: ClauseDB RealWorld -> IO [ClauseIdx]
 clauseIdxs = fmap reverse . foldClausesM (\acc idx _ _ -> return (idx : acc)) []
@@ -42,6 +45,16 @@ spec = describe "ClauseDB" $ do
       c:_ <- clauseIdxs db
       deleteClause db c
       clauseDbToList db `shouldReturn` dimacsToLit [[2, 3]]
+
+  it "compact" $ do
+      db <- buildClauseDb []
+      clause1 <- VU.thaw $ VU.fromList $ map fromDimacs [7, 8]
+      c1 <- addClause db clause1 1
+      clause2 <- VU.thaw $ VU.fromList $ map fromDimacs [9, 10]
+      _ <- addClause db clause2 2
+      deleteClause db c1
+      compactDb db (\_ _ _ -> return ())
+      clauseDbToList db `shouldReturn` dimacsToLit [[9, 10]]
 
   it "find unit clauses" $ do
       let cnf = dimacsToLit [[1], [2, 3], [4]]
@@ -73,6 +86,12 @@ spec = describe "ClauseDB" $ do
                         VU.toList frozenClause `shouldBe` map fromDimacs expectedClause
                         deleteClause db clauseIdx
                         return (left ++ drop 1 right)
+          apply model CompactDb = do
+                    compactDb db movedCB
+                    live <- clauseIdxs db
+                    -- everything got a new clause index
+                    return $ zip live (map snd model)
+          movedCB old new _ = old `shouldNotBe` new
       live <- clauseIdxs db
       let initialModel = zip live (map nub initial)
       check initialModel
