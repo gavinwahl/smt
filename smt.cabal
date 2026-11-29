@@ -13,7 +13,7 @@ library
   import:          shared
   hs-source-dirs:  src
   build-depends:   repl-print
-  exposed-modules: Bits, Smt, Sudoku, Dimacs, Euf, Circuit, GrowVec, Dpll, Rup, Cdcl, Lits, ClauseDB, VarHeap, Utils
+  exposed-modules: Bits, Smt, Sudoku, Dimacs, Euf, Circuit, GrowVec, Dpll, Rup, Cdcl, Lits, ClauseDB, VarHeap, Utils, Counters
   ghc-options:     -interactive-print=Repl.replPrint
 
 test-suite smt

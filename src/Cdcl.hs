@@ -1,6 +1,6 @@
 {-# LANGUAGE RecordWildCards, TemplateHaskell #-}
 {-# OPTIONS_GHC -fplugin=Test.Inspection.Plugin #-}
-module Cdcl (cdcl, cdclRup, inspectionTestResult) where
+module Cdcl (cdcl, cdclStats, cdclRup, inspectionTestResult) where
 
 import Data.List (sortOn, nub)
 import Control.Monad.ST
@@ -19,6 +19,7 @@ import Lits
 import ClauseDB
 import qualified VarHeap
 import Utils
+import Counters
 
 
 buildWatches :: (PrimMonad m) => Int -> ClauseDB (PrimState m) -> m (LitMap (GrowVec.GrowVec (PrimState m) ClauseIdx))
@@ -55,7 +56,10 @@ lubyAt i
 type Level = Int
 
 cdcl :: Int -> [[Int]] -> Maybe [Int]
-cdcl nVars formula = runST $ cdclCore nVars formula False (const $ return ()) 2000 300 0.2
+cdcl nVars formula = fst $ cdclStats nVars formula
+
+cdclStats :: Int -> [[Int]] -> (Maybe [Int], [(Counter, Int)])
+cdclStats nVars formula = runST $ cdclCore nVars formula False (const $ return ()) 2000 300 0.2
 
 cdclRup :: Int -> [[Int]] -> ([[Int]], Maybe [Int])
 cdclRup nVars formula = runST $ do
@@ -63,14 +67,14 @@ cdclRup nVars formula = runST $ do
   let emitRup getClause = do
         clause <- getClause
         modifySTRef' rupCollector (clause:)
-  model <- cdclCore nVars formula True emitRup 5 10 0.1
+  (model, _) <- cdclCore nVars formula True emitRup 5 10 0.1
   rup <- readSTRef rupCollector
   return (reverse rup, model)
 
 {-# INLINE cdclCore #-}
-cdclCore :: Int -> [[Int]] -> Bool -> (ST s [Int] -> ST s ()) -> Int -> Int -> Double -> ST s (Maybe [Int])
+cdclCore :: Int -> [[Int]] -> Bool -> (ST s [Int] -> ST s ()) -> Int -> Int -> Double -> ST s (Maybe [Int], [(Counter, Int)])
 cdclCore nVars formula debug emitRup firstPrune pruneRaise maxGarbage
-  | any null formula = emitRup (return []) >> return Nothing
+  | any null formula = emitRup (return []) >> return (Nothing, [])
   | otherwise = do
       db <- buildClauseDb (map (map fromDimacs) formula)
       watches <- buildWatches nVars db
@@ -89,11 +93,9 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise maxGarbage
       seen <- newVarMap nVars False
       learnedBuffer <- GrowVec.new 10
       removedBuffer <- GrowVec.new 10
+      counters <- makeCounters
 
-      conflictCountRef <- newPrimVar (0::Int)
-      restartsRef <- newPrimVar (0::Int)
       nextRestartAtRef <- newPrimVar (100::Int)
-      prunesRef <- newPrimVar (0::Int)
       nextPruneAtRef <- newPrimVar firstPrune
 
       let
@@ -265,6 +267,10 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise maxGarbage
             forM_ [h - 1, h - 2 .. mark] $ \n -> do
               GrowVec.read trail n >>= unassign
             GrowVec.truncate trail mark
+            -- Every assignment is a push onto the trail, so we can derive the
+            -- count since the last undo by how far down the trail we've gone.
+            -- More efficient to do here than on every assign.
+            incrementCounter counters Propagations (h - mark)
             writePrimVar queueHeadRef mark
           GrowVec.truncate stack toLevel
 
@@ -346,7 +352,11 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise maxGarbage
           mergeClause clause  -- start learnedBuffer with the conflict clause
           trailHeight <- GrowVec.height trail
           uip <- loop (trailHeight - 1)  -- resolve down the trail
+          learnedLiteralCount <- GrowVec.height learnedBuffer
+          incrementCounter counters LearnedLiterals learnedLiteralCount
           minimizeLearned
+          minimizedLiteralCount <- GrowVec.height learnedBuffer
+          incrementCounter counters MinimizedLearnedLiterals minimizedLiteralCount
           (backjump, lbd) <- postprocessLearned uip
 
           GrowVec.forM_ learnedBuffer $ \lit -> do
@@ -413,7 +423,7 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise maxGarbage
           when debug $ checkReasonInvariant conflict
           if conflict /= noClause
              then do
-               modifyPrimVar conflictCountRef (+1)
+               incrementCounter counters Conflicts 1
                level <- GrowVec.height stack
                if level == 0
                  then do
@@ -435,7 +445,7 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise maxGarbage
                   search
             else do
               nextRestart <- readPrimVar nextRestartAtRef
-              conflicts <- readPrimVar conflictCountRef
+              conflicts <- getCounter counters Conflicts
               when (conflicts >= nextRestart) restart
               when debug checkWatchesInvariant
               nextBranch <- chooseNextBranch
@@ -444,6 +454,7 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise maxGarbage
                   satisfying <- GrowVec.toList trail
                   return $ Just $ map toDimacs satisfying
                 Just v -> do
+                  incrementCounter counters Decisions 1
                   phase <- readVarMap phases v
                   mark <- GrowVec.height trail
                   GrowVec.push stack mark
@@ -451,8 +462,8 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise maxGarbage
                   search
 
         restart = do
-          restarts <- modifyAndReadPrimVar restartsRef (1+)
-          conflicts <- readPrimVar conflictCountRef
+          restarts <- incrementAndReadCounter counters Restarts 1
+          conflicts <- getCounter counters Conflicts
           writePrimVar nextRestartAtRef (conflicts + 100 * lubyAt restarts)
           undoTo 0
           nextPrune <- readPrimVar nextPruneAtRef
@@ -460,7 +471,7 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise maxGarbage
           when debug checkVarHeap
 
         pruneLearned = {-# SCC "pruneLearned" #-} do
-          prunes <- modifyAndReadPrimVar prunesRef (+1)
+          prunes <- incrementAndReadCounter counters Prunes 1
           modifyPrimVar nextPruneAtRef (+ (firstPrune + pruneRaise * prunes))
           learned <- learnedClauses db
           let atRisk = filter (\(_, score, len) -> score > 2 && len > 2) learned
@@ -475,6 +486,7 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise maxGarbage
               level <- readVarMap varLevel (var lit)
               assert "Level must be 0 when compacting" $ level == 0
               writeVarMap varReason (var lit) clauseGone
+            incrementCounter counters Compactions 1
             compactDb db clauseMoved
 
         clauseMoved old new clauseSlice = do
@@ -503,9 +515,14 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise maxGarbage
 
       units <- findUnitClauses db
       unitConflicts <- filterM assignUnit units
-      if null unitConflicts
+      model <- if null unitConflicts
         then search
         else emitRup (return []) >> return Nothing
+
+      trailHeight <- GrowVec.height trail
+      incrementCounter counters Propagations trailHeight
+      frozenCounters <- exportCounters counters
+      return (model, frozenCounters)
 
 inspectionTestResult :: [Result]
 inspectionTestResult = [$(inspectTest $ mkObligation 'cdcl (NoUseOf

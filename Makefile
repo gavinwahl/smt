@@ -31,20 +31,24 @@ prof-test:
 
 # make bench              the quick tier
 # make bench TIER=long    the long tier
+# make bench LIMIT=300    seconds allowed per file
+# make bench PERF=1       also shows instructions and cache misses
 # Prints each file's time, its speedup over the saved baseline, how many
-# times slower than minisat it is, its peak resident memory, and counters
-# from perf.
+# times slower than minisat it is, its peak resident memory, its conflicts
+# against the baseline's, and its propagations per conflict.
 TIER = quick
+BENCH = bench/run.py $$(cabal list-bin exe:sat) $(TIER) \
+        $(if $(LIMIT),--limit $(LIMIT)) $(if $(PERF),--perf)
 
 bench:
 	cabal build -v0 exe:sat
-	bench/run.sh $$(cabal list-bin exe:sat) $(TIER)
+	$(BENCH)
 
 # Makes this run the baseline that later runs on this machine are compared
 # with.
 bench-save:
 	cabal build -v0 exe:sat
-	bench/run.sh $$(cabal list-bin exe:sat) $(TIER) save
+	$(BENCH) --save
 
 # One profile covering every file in the quick tier. Writes sat.prof.
 bench-prof:

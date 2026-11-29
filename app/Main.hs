@@ -8,7 +8,8 @@ import System.Environment (getArgs)
 import System.Exit (ExitCode (..), die, exitWith)
 
 import Dimacs (parseDimacs)
-import Cdcl (cdcl)
+import Cdcl (cdclStats)
+import Counters (Counter)
 
 -- | With one argument, solves that DIMACS CNF file and prints the result in the
 -- SAT competition's output format.
@@ -22,7 +23,8 @@ main = do
   case args of
     [] -> die "usage: sat FILE.cnf..."
     [path] -> do
-      result <- solveFile path
+      (result, counters) <- solveFile path
+      printCounters counters
       case result of
         Nothing -> do
           putStrLn "s UNSATISFIABLE"
@@ -32,16 +34,21 @@ main = do
           putStrLn ("v " ++ unwords (map show (sortOn abs model)) ++ " 0")
           exitWith (ExitFailure 10)
     paths -> forM_ paths $ \path -> do
-      result <- solveFile path
+      (result, counters) <- solveFile path
+      printCounters counters
       putStrLn (path ++ ": " ++ maybe "UNSATISFIABLE" (const "SATISFIABLE") result)
 
+printCounters :: [(Counter, Int)] -> IO ()
+printCounters counters = forM_ counters $ \(counter, value) ->
+                            putStrLn $ "c " ++ show counter ++ " " ++ show value
+
 -- | The model of the DIMACS CNF file at the path, or Nothing if it is unsatisfiable.
-solveFile :: FilePath -> IO (Maybe [Int])
+solveFile :: FilePath -> IO (Maybe [Int], [(Counter, Int)])
 solveFile path = do
   (nVars, clauses) <- parseDimacs <$> BS.readFile path
-  let result = cdcl nVars clauses
+  let (result, counters) = cdclStats nVars clauses
   forM_ result $ \model -> do
     let trueLiterals = IntSet.fromList model
     unless (all (any (`IntSet.member` trueLiterals)) clauses) $
       die "cdcl returned a model that falsifies a clause"
-  return result
+  return (result, counters)
