@@ -11,7 +11,6 @@ import Data.Bits (popCount, testBit)
 import Bits
 
 import Smt
-import Euf
 import qualified Circuit as C
 import qualified Rup
 import Circuit ((.+), (.==))
@@ -20,6 +19,8 @@ import qualified CdclSpec
 import qualified GrowVecSpec
 import qualified VarHeapSpec
 import qualified ClauseDBSpec
+import qualified UnionFindSpec
+import qualified EufSpec
 
 
 variablePool :: Gen String
@@ -71,10 +72,12 @@ isUnitClause _ = False
 
 main :: IO ()
 main = hspec $ do
-  describe "CDCL" CdclSpec.spec
-  describe "GrowVec" GrowVecSpec.spec
-  describe "VarHeap" VarHeapSpec.spec
-  describe "ClauseDB" ClauseDBSpec.spec
+  CdclSpec.spec
+  GrowVecSpec.spec
+  VarHeapSpec.spec
+  ClauseDBSpec.spec
+  UnionFindSpec.spec
+  EufSpec.spec
 
   describe "eval" $ do
     it "var" $ do
@@ -326,74 +329,6 @@ main = hspec $ do
         let (ints, _) = encodeDimacs cnf
         maximum (concatMap (map abs) ints) `shouldBe` length (nub $ cnfVariables cnf)
 
-
-  describe "EUF" $ do
-    it "subterms" $ do
-      let term = Apply "f" [Apply "f" [Constant "a"]]
-      sort (subterms term) `shouldBe` sort [Constant "a", Apply "f" [Constant "a"], term]
-    describe "formulaTerms" $ do
-      it "simple" $ do
-        let formula = And (equal (Constant "a") (Constant "b")) (equal (Constant "b") (Constant "c"))
-        formulaTerms formula `shouldBe` sort [Constant "a", Constant "b", Constant "c"]
-      it "nested" $ do
-        let formula = Not (equal (Apply "f" [Apply "g" [Constant "a"]]) (Constant "a"))
-        formulaTerms formula `shouldBe` sort [Constant "a", Apply "g" [Constant "a"], Apply "f" [Apply "g" [Constant "a"]]]
-
-    describe "functionalConsistency" $ do
-      it "functionalConsistency" $ do
-        let terms = [Constant "a", Constant "b", Apply "f" [Constant "a"], Apply "f" [Constant "b"]]
-        let formulaExpected = equal (Constant "a") (Constant "b") `implies` equal (Apply "f" [Constant "a"]) (Apply "f" [Constant "b"])
-        solve (Not (functionalConsistency terms `iff` formulaExpected)) `shouldBe` Nothing
-
-      it "3 terms" $ do
-        let terms = [Constant "a", Constant "b", Constant "c", Apply "f" [Constant "a"], Apply "f" [Constant "b"], Apply "f" [Constant "c"]]
-        let formulaExpected =
-              allTrue
-                [
-                  equal (Constant "a") (Constant "b") `implies` equal (Apply "f" [Constant "a"]) (Apply "f" [Constant "b"]),
-                  equal (Constant "a") (Constant "c") `implies` equal (Apply "f" [Constant "a"]) (Apply "f" [Constant "c"]),
-                  equal (Constant "b") (Constant "c") `implies` equal (Apply "f" [Constant "b"]) (Apply "f" [Constant "c"])
-                ]
-        solve (Not (functionalConsistency terms `iff` formulaExpected)) `shouldBe` Nothing
-
-      it "arity" $ do
-        let terms = [Constant "a", Constant "b", Apply "f" [Constant "a"], Apply "f" [Constant "b", Constant "b"]]
-        solve (Not (functionalConsistency terms)) `shouldBe` Nothing
-
-    describe "transitivity" $ do
-      it "3 terms" $ do
-        let (x, y, z) = (Constant "x", Constant "y", Constant "z")
-        let expected = allTrue [
-                (equal x y `And` equal y z) `implies` equal x z,
-                (equal y z `And` equal z x) `implies` equal y x,
-                (equal y x `And` equal x z) `implies` equal y z
-              ]
-        solve (Not (transitivity [x, y, z] `iff` expected)) `shouldBe` Nothing
-
-    describe "proveEuf" $ do
-      it "puzzle" $ do
-        let a = Constant "a"
-            f_1 = Apply "f" [a]
-            f_3 = Apply "f" [Apply "f" [f_1]]
-            f_5 = Apply "f" [Apply "f" [f_3]]
-            claim = ((f_5 `equal` a) `And` (f_3 `equal` a)) `implies` (f_1 `equal` a)
-        proveEuf claim `shouldBe` Nothing
-      it "false" $ do
-        let a = Constant "a"
-            b = Constant "b"
-            claim = equal (Apply "f" [a]) (Apply "f" [b]) `implies` equal a b
-        case proveEuf claim of
-          Nothing -> expectationFailure "Proved a false claim"
-          Just classes -> eval claim (classesToEnv classes) `shouldBe` False
-
-      it "transitive" $ do
-        let a = Constant "a"
-            b = Constant "b"
-            c = Constant "c"
-            d = Constant "d"
-            claim = (equal a b `And` equal b c `And` equal c d) `implies` equal a d
-        proveEuf claim `shouldBe` Nothing
-
     describe "builder" $ do
       let cases =
             [ (Var "x", True)
@@ -472,6 +407,3 @@ main = hspec $ do
       Rup.runRup [] [[]] `shouldBe` Left (0, [])
     it "variable in proof but not claim" $ do
       Rup.runRup [[1,2]] [[3,1,2], []] `shouldBe` Left (1, [])
-
-classesToEnv :: [[Term]] -> Env Atom
-classesToEnv classes (Equal a b) = any (\cls -> a `elem` cls && b `elem` cls) classes

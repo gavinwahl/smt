@@ -13,7 +13,8 @@ library
   import:          shared
   hs-source-dirs:  src
   build-depends:   repl-print
-  exposed-modules: Bits, Smt, Sudoku, Dimacs, Euf, Circuit, GrowVec, Dpll, Rup, Cdcl, Lits, ClauseDB, VarHeap, Utils, Counters
+  exposed-modules: Bits, Smt, Sudoku, Dimacs, Euf, Circuit, GrowVec, Dpll, Rup,
+                   Cdcl, Lits, ClauseDB, VarHeap, Utils, Counters, UnionFind
   ghc-options:     -interactive-print=Repl.replPrint
 
 test-suite smt
@@ -21,7 +22,7 @@ test-suite smt
   type:           exitcode-stdio-1.0
   hs-source-dirs: test
   main-is:        Main.hs
-  other-modules:  CdclSpec, GrowVecSpec, VarHeapSpec, ClauseDBSpec
+  other-modules:  CdclSpec, GrowVecSpec, VarHeapSpec, ClauseDBSpec, UnionFindSpec, EufSpec
   build-depends:  smt, hspec, QuickCheck
   ghc-options: -Wno-x-partial
 

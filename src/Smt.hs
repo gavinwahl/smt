@@ -5,7 +5,7 @@ import Control.Monad.State
 import qualified Data.Map as Map
 import Data.Tuple (swap)
 import qualified Data.Set as Set
-import Control.Monad (replicateM)
+import Control.Monad (replicateM, ap)
 
 import qualified Dpll
 import qualified Dimacs
@@ -19,7 +19,20 @@ data Formula v = Var v
              -- not necessary, but much more efficient tseitin encoding
              | Xor (Formula v) (Formula v)
              | Maj (Formula v) (Formula v) (Formula v)
-             deriving (Eq)
+             deriving (Eq, Functor)
+
+instance Applicative Formula where
+  pure = Var
+  (<*>) = ap
+
+instance Monad Formula where
+  Var x >>= f = f x
+  Const b >>= _ = Const b
+  Not a >>= f = Not (a >>= f)
+  And a b >>= f = And (a >>= f) (b >>= f)
+  Or a b >>= f = Or (a >>= f) (b >>= f)
+  Xor a b >>= f = Xor (a >>= f) (b >>= f)
+  Maj a b c >>= f = Maj (a >>= f) (b >>= f) (c >>= f)
 
 -- | The name a variable is printed with.
 class ShowVariable v where
