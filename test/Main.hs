@@ -21,6 +21,7 @@ import qualified VarHeapSpec
 import qualified ClauseDBSpec
 import qualified UnionFindSpec
 import qualified EufSpec
+import qualified BVESpec
 
 
 variablePool :: Gen String
@@ -78,6 +79,7 @@ main = hspec $ do
   ClauseDBSpec.spec
   UnionFindSpec.spec
   EufSpec.spec
+  BVESpec.spec
 
   describe "eval" $ do
     it "var" $ do
