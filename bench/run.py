@@ -13,6 +13,9 @@ For each file it prints:
   props/confl    literals assigned per conflict, decisions included. This
                  is the propagation work the solver did to reach each
                  conflict. Time per conflict follows it.
+  Mprops/s       millions of literals assigned per second of wall-clock
+                 time. The time includes loading the file.
+  minisat        the same for minisat
 and with --perf:
   ins (G)        billions of instructions
   ins/cycle      instructions per cycle
@@ -24,8 +27,21 @@ lines, and are "-" for a solver that prints none.
 With --save, this run becomes the baseline in bench/baseline-TIER-HOST.txt.
 Each machine has its own baseline.
 
-minisat's times are measured once per machine and kept in
+minisat's times and propagations are measured once per machine and kept in
 bench/minisat-TIER-HOST.txt. Delete the file to measure them again.
+
+The order of the literals in a clause changes the search. The same clauses
+in another order can take half or twice the conflicts. With --shuffles N,
+the solver runs N times on each file, each time with the literals of every
+clause in a different random order, and each number printed is the
+geometric mean of the N runs. Peak memory is the largest of them. A file
+times out if any of its runs does. The orders are the same in every run of
+this script, so two solvers are compared on the same N files. Use it to
+compare changes to the search: restarts, decisions, clause learning and
+deletion. A change that leaves the conflicts of every file as they were
+needs no shuffles. The baseline for N shuffles is kept apart, in
+bench/baseline-TIER-shufflesN-HOST.txt. minisat always runs on the file as
+written.
 
 The speedup compares cycles because they vary less between runs than time
 does: 0.2% against up to 4%. Two runs of the same search differ by under
@@ -52,12 +68,16 @@ Sources:
   pipeN                  Velev, pipe_unsat_1.0 (Npipe_k)
                          https://cs.ubc.ca/~hoos/SATLIB/I-Velev03/index.htm
   uf150, uuf150          SATLIB uniform random 3-SAT
+  the big and huge       SAT Competition instances from
+  tiers                  https://benchmark-database.de, downloaded with
+                         make bench-fetch TIER=big and TIER=huge
   rand200, rand225       random 3-SAT at 4.26 clauses per variable
 """
 
 import argparse
 import math
 import os
+import random
 import re
 import shutil
 import signal
@@ -72,7 +92,11 @@ UNSATISFIABLE = 20
 SATISFIABLE = 10
 
 BASELINE_COLUMNS = ["name", "ms", "cycles", "kilobytes", "conflicts"]
-MINISAT_COLUMNS = ["name", "ms", "limit"]
+MINISAT_COLUMNS = ["name", "ms", "propagations", "limit"]
+
+# Each matches (name, count) in a line of a solver's output.
+SOLVER_COUNTERS = r"^c (\w+) (\d+)$"
+MINISAT_COUNTERS = r"^(\w+)\s+: (\d+)"
 
 
 @dataclass
@@ -97,7 +121,7 @@ def l2_miss_event():
     return events[vendor]
 
 
-def measure(command, file, expected, limit, work, l2_misses):
+def measure(command, file, expected, limit, work, l2_misses, counter_pattern=SOLVER_COUNTERS):
     """
     Returns the Measurement of a command on a file.
     Returns "timeout" if it ran past the limit.
@@ -136,7 +160,7 @@ def measure(command, file, expected, limit, work, l2_misses):
     seconds = float(re.search(r"([\d.]+)\s+seconds time elapsed", perf).group(1))
     counters = {
         name: int(value)
-        for name, value in re.findall(r"^c (\w+) (\d+)$", out_path.read_text(), re.M)
+        for name, value in re.findall(counter_pattern, out_path.read_text(), re.M)
     }
     return Measurement(
         ms=int(seconds * 1000),
@@ -181,35 +205,97 @@ def geometric_mean(ratios):
     return math.exp(sum(math.log(r) for r in ratios) / len(ratios))
 
 
+def write_shuffle(file, seed, path):
+    """Writes the DIMACS file to path with the literals of each clause in an order drawn from the seed."""
+    order = random.Random(seed)
+    clause = []
+    with open(file) as source, open(path, "w") as shuffle:
+        for line in source:
+            if line.startswith("c"):
+                continue
+            if line.startswith("p"):
+                shuffle.write(line)
+                continue
+            for token in line.split():
+                if token == "0":
+                    order.shuffle(clause)
+                    shuffle.write(" ".join(clause) + " 0\n")
+                    clause = []
+                else:
+                    clause.append(token)
+
+
+def mean_measurement(measurements):
+    """Returns a Measurement with the geometric mean of each count and the largest peak memory."""
+    def mean(values):
+        if None in values:
+            return None
+        # A conflict count can be 0. The floor keeps its logarithm defined.
+        return round(geometric_mean([max(value, 1) for value in values]))
+
+    return Measurement(
+        ms=mean([m.ms for m in measurements]),
+        cycles=mean([m.cycles for m in measurements]),
+        kilobytes=max(m.kilobytes for m in measurements),
+        instructions=mean([m.instructions for m in measurements]),
+        l2_misses=mean([m.l2_misses for m in measurements]),
+        counters={
+            name: mean([m.counters.get(name) for m in measurements])
+            for name in measurements[0].counters
+        },
+    )
+
+
+def measure_shuffles(command, file, expected, limit, work, l2_misses, shuffles):
+    """
+    Returns the mean Measurement of a command on that many shuffles of a file.
+    Returns "timeout" or "wrong" if any run did.
+    """
+    shuffle = work / "shuffle.cnf"
+    measurements = []
+    for index in range(shuffles):
+        write_shuffle(file, f"{file.stem} {index}", shuffle)
+        result = measure(command, shuffle, expected, limit, work, l2_misses)
+        if not isinstance(result, Measurement):
+            return result
+        measurements.append(result)
+    return mean_measurement(measurements)
+
+
 class Minisat:
-    """minisat's time on each file, measured once and kept in a file."""
+    """minisat's time and propagations on each file, measured once and kept in a file."""
 
     def __init__(self, path, limit, work, l2_misses):
         self.path, self.limit, self.work, self.l2_misses = path, limit, work, l2_misses
         self.table = read_table(path, MINISAT_COLUMNS)
         self.installed = shutil.which("minisat") is not None
 
-    def ms(self, name, file, expected):
-        """Returns minisat's milliseconds on the file, or None if it timed out or is not installed."""
+    def measurement(self, name, file, expected):
+        """
+        Returns (milliseconds, propagations) for minisat on the file.
+        Both are None if it timed out or is not installed.
+        """
         saved = self.table.get(name)
         # A saved timeout says nothing about a longer limit.
-        if saved and (saved["ms"] != "timeout" or int(saved["limit"]) >= self.limit):
-            return number(saved["ms"])
-        if not self.installed:
-            return None
-        result = measure(["minisat", "-verb=0"], file, expected, self.limit, self.work, self.l2_misses)
-        if result == "wrong":
-            sys.exit(f"minisat gave the wrong answer on {file}")
-        ms = "timeout" if result == "timeout" else result.ms
-        self.table[name] = {"name": name, "ms": ms, "limit": self.limit}
-        write_table(self.path, MINISAT_COLUMNS, self.table)
-        return number(str(ms))
+        if not saved or (saved["ms"] == "timeout" and int(saved["limit"]) < self.limit):
+            if not self.installed:
+                return None, None
+            # minisat prints its propagations only at -verb=1.
+            result = measure(["minisat", "-verb=1"], file, expected, self.limit, self.work, self.l2_misses, MINISAT_COUNTERS)
+            if result == "wrong":
+                sys.exit(f"minisat gave the wrong answer on {file}")
+            saved = {"name": name, "ms": "timeout", "propagations": "-", "limit": self.limit}
+            if result != "timeout":
+                saved |= {"ms": str(result.ms), "propagations": str(result.counters["propagations"])}
+            self.table[name] = saved
+            write_table(self.path, MINISAT_COLUMNS, self.table)
+        return number(saved["ms"]), number(saved["propagations"])
 
 
 def columns(perf):
-    """Returns (header, width, cell) for each column. cell takes (result, before, minisat_ms)."""
+    """Returns (header, width, cell) for each column. cell takes (result, before, minisat), minisat being (ms, propagations)."""
     def solved(cell):
-        return lambda result, before, minisat_ms: cell(result, before, minisat_ms) if isinstance(result, Measurement) else "-"
+        return lambda result, before, minisat: cell(result, before, minisat) if isinstance(result, Measurement) else "-"
 
     def conflicts(result):
         return result.counters.get("Conflicts")
@@ -221,12 +307,14 @@ def columns(perf):
     shown = [
         ("seconds", 8, lambda r, b, m: f"{r.ms / 1000:.3f}" if isinstance(r, Measurement) else r.upper()),
         ("speedup", 8, solved(lambda r, b, m: ratio(saved(b, "cycles"), r.cycles))),
-        ("x minisat", 10, solved(lambda r, b, m: ratio(max(r.ms, 1), m and max(m, 1), digits=1))),
+        ("x minisat", 10, solved(lambda r, b, m: ratio(max(r.ms, 1), m[0] and max(m[0], 1), digits=1))),
         ("MB", 6, solved(lambda r, b, m: f"{r.kilobytes / 1024:.0f}")),
         ("x base", 7, solved(lambda r, b, m: ratio(r.kilobytes, saved(b, "kilobytes")))),
         ("conflicts", 10, solved(lambda r, b, m: str(conflicts(r) if conflicts(r) is not None else "-"))),
         ("x base", 7, solved(lambda r, b, m: ratio(conflicts(r), saved(b, "conflicts")))),
         ("props/confl", 12, solved(lambda r, b, m: ratio(r.counters.get("Propagations"), conflicts(r), digits=1))),
+        ("Mprops/s", 9, solved(lambda r, b, m: ratio(r.counters.get("Propagations"), max(r.ms, 1), scale=1e-3))),
+        ("minisat", 8, solved(lambda r, b, m: ratio(m[1], m[0] and max(m[0], 1), scale=1e-3))),
     ]
     if perf:
         shown += [
@@ -240,19 +328,23 @@ def columns(perf):
 def main():
     parser = argparse.ArgumentParser(description="Benchmark a SAT solver against a saved baseline.")
     parser.add_argument("solver")
-    parser.add_argument("tier", help="a directory under bench/, such as quick or long")
+    parser.add_argument("tier", help="a directory under bench/: quick, long, big or huge")
     parser.add_argument("--save", action="store_true", help="make this run the baseline")
     parser.add_argument("--perf", action="store_true", help="show instruction and cache miss columns")
     parser.add_argument("--limit", type=int, default=120, help="seconds allowed per file (default 120)")
+    parser.add_argument("--shuffles", type=int, default=0, help="run each file this many times, each with its literals in a different order")
     args = parser.parse_args()
 
     bench = Path(__file__).parent
     host = socket.gethostname()
-    baseline_path = bench / f"baseline-{args.tier}-{host}.txt"
+    shuffles = f"-shuffles{args.shuffles}" if args.shuffles else ""
+    baseline_path = bench / f"baseline-{args.tier}{shuffles}-{host}.txt"
     baseline = read_table(baseline_path, BASELINE_COLUMNS)
     l2_misses = l2_miss_event()
     files = [(file, UNSATISFIABLE) for file in sorted((bench / args.tier / "unsat").glob("*.cnf"))]
     files += [(file, SATISFIABLE) for file in sorted((bench / args.tier / "sat").glob("*.cnf"))]
+    if not files:
+        sys.exit(f"no .cnf files in {bench / args.tier}")
     shown = columns(args.perf)
 
     print(f"{'':<20}" + "".join(f"{header:>{width}}" for header, width, _ in shown))
@@ -267,9 +359,12 @@ def main():
         for file, expected in files:
             name = file.stem
             before = baseline.get(name)
-            result = measure([args.solver], file, expected, args.limit, work, l2_misses)
-            minisat_ms = minisat.ms(name, file, expected)
-            print(f"{name:<20}" + "".join(f"{cell(result, before, minisat_ms):>{width}}" for _, width, cell in shown), flush=True)
+            if args.shuffles:
+                result = measure_shuffles([args.solver], file, expected, args.limit, work, l2_misses, args.shuffles)
+            else:
+                result = measure([args.solver], file, expected, args.limit, work, l2_misses)
+            minisat_ms, minisat_propagations = minisat.measurement(name, file, expected)
+            print(f"{name:<20}" + "".join(f"{cell(result, before, (minisat_ms, minisat_propagations)):>{width}}" for _, width, cell in shown), flush=True)
 
             if result == "wrong":
                 failed = True

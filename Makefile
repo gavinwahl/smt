@@ -8,7 +8,7 @@ PROF = --enable-profiling --profiling-detail=none \
 #   make test MATCH='/CDCL/rup refutation/' SEED=1956039130
 HSPEC = $(if $(MATCH),--match "$(MATCH)") $(if $(SEED),--seed $(SEED))
 
-.PHONY: build test sat prof prof-test bench bench-save prof-bench
+.PHONY: build test sat prof prof-test bench bench-save prof-bench bench-fetch
 
 build:
 	cabal build all
@@ -31,18 +31,29 @@ prof-test:
 
 # make bench              the quick tier
 # make bench TIER=long    the long tier
+# make bench TIER=big     the big tier, after make bench-fetch TIER=big
+# make bench TIER=huge    the huge tier, after make bench-fetch TIER=huge
 # make bench LIMIT=300    seconds allowed per file
 # make bench PERF=1       also shows instructions and cache misses
+# make bench SHUFFLES=3   the mean of 3 runs of each file, each with the
+#                         literals of its clauses in a different order
 # Prints each file's time, its speedup over the saved baseline, how many
 # times slower than minisat it is, its peak resident memory, its conflicts
-# against the baseline's, and its propagations per conflict.
+# against the baseline's, its propagations per conflict, and its and
+# minisat's propagations per second.
 TIER = quick
 BENCH = bench/run.py $$(cabal list-bin exe:sat) $(TIER) \
-        $(if $(LIMIT),--limit $(LIMIT)) $(if $(PERF),--perf)
+        $(if $(LIMIT),--limit $(LIMIT)) $(if $(PERF),--perf) \
+        $(if $(SHUFFLES),--shuffles $(SHUFFLES))
 
 bench:
 	cabal build -v0 exe:sat
 	$(BENCH)
+
+# make bench-fetch TIER=big
+# Downloads the big or the huge tier. Their files are not in the repository.
+bench-fetch:
+	bench/fetch.py $(TIER)
 
 # Makes this run the baseline that later runs on this machine are compared
 # with.

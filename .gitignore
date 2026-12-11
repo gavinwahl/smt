@@ -2,3 +2,5 @@ dist-newstyle/
 dist-prof/
 dist-ticky/
 *.prof
+bench/big/*/*.cnf
+bench/huge/*/*.cnf
