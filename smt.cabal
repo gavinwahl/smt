@@ -14,7 +14,8 @@ library
   hs-source-dirs:  src
   build-depends:   repl-print
   exposed-modules: Bits, Smt, Sudoku, Dimacs, Euf, Circuit, GrowVec, Dpll, Rup,
-                   Cdcl, Lits, ClauseDB, VarHeap, Utils, Counters, UnionFind, BVE
+                   Cdcl, Lits, ClauseDB, VarHeap, Utils, Counters, UnionFind, BVE,
+                   MovingAverage
   ghc-options:     -interactive-print=Repl.replPrint
 
 test-suite smt

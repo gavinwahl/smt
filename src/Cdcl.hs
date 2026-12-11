@@ -11,7 +11,6 @@ import Control.Monad.Primitive
 import qualified Data.Vector.Unboxed.Mutable as VUM
 import qualified Data.IntSet as IS
 import Test.Inspection
-import Data.Bits (countLeadingZeros, finiteBitSize, shiftL)
 import Data.Ord
 
 import qualified GrowVec
@@ -20,6 +19,7 @@ import ClauseDB
 import qualified VarHeap
 import Utils
 import Counters
+import qualified MovingAverage
 
 
 buildWatches :: (PrimMonad m) => Int -> ClauseDB (PrimState m) -> m (LitMap (GrowVec.GrowVec (PrimState m) ClauseIdx))
@@ -43,16 +43,6 @@ replaceWatch old new watches = loop 0 =<< GrowVec.height watches
                  then GrowVec.write watches n new
                  else loop (n + 1) len
 
-lubyAt :: Int -> Int
-lubyAt i
-  | i <= 0    = error "Index must be >= 1"
-  | i == full = 1 `shiftL` (k - 1)
-  | otherwise = lubyAt (i - (1 `shiftL` (k - 1)) + 1)
-  where
-    -- k is the smallest integer such that 2^k - 1 >= i
-    k    = finiteBitSize i - countLeadingZeros i
-    full = (1 `shiftL` k) - 1
-
 type Level = Int
 
 cdcl :: Int -> [[Int]] -> Maybe [Int]
@@ -70,6 +60,11 @@ cdclRup nVars formula = runST $ do
   (model, _) <- cdclCore nVars formula True emitRup 5 10 0.1
   rup <- readSTRef rupCollector
   return (reverse rup, model)
+
+-- Values from 10 to 40 give approximately the same number of conflicts.
+-- Setting too low makes undoing/redoing the trail take more time.
+minRestartConflicts :: Int
+minRestartConflicts = 20
 
 {-# INLINE cdclCore #-}
 cdclCore :: Int -> [[Int]] -> Bool -> (ST s [Int] -> ST s ()) -> Int -> Int -> Double -> ST s (Maybe [Int], [(Counter, Int)])
@@ -94,8 +89,10 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise maxGarbage
       learnedBuffer <- GrowVec.new 10
       removedBuffer <- GrowVec.new 10
       counters <- makeCounters
+      slowLbdAvg <- MovingAverage.new 100_000
+      fastLbdAvg <- MovingAverage.new 33
 
-      nextRestartAtRef <- newPrimVar (100::Int)
+      nextRestartAtRef <- newPrimVar minRestartConflicts
       nextPruneAtRef <- newPrimVar firstPrune
 
       let
@@ -359,6 +356,9 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise maxGarbage
           incrementCounter counters MinimizedLearnedLiterals minimizedLiteralCount
           (backjump, lbd) <- postprocessLearned uip
 
+          MovingAverage.update slowLbdAvg (fromIntegral lbd)
+          MovingAverage.update fastLbdAvg (fromIntegral lbd)
+
           GrowVec.forM_ learnedBuffer $ \lit -> do
             writeVarMap seen (var lit) False
 
@@ -446,7 +446,19 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise maxGarbage
             else do
               nextRestart <- readPrimVar nextRestartAtRef
               conflicts <- getCounter counters Conflicts
-              when (conflicts >= nextRestart) restart
+              slow <- MovingAverage.read slowLbdAvg
+              fast <- MovingAverage.read fastLbdAvg
+              nextPrune <- readPrimVar nextPruneAtRef
+              let pruneDue = conflicts > nextPrune
+                  -- Restart when recent LBDs are worse than the long-term
+                  -- average, but not more frequently than minRestartConflicts
+                  restartDue = conflicts >= nextRestart && fast > slow * 1.1
+              -- Don't delay pruning even if it's not time for a restart. It
+              -- only works at level 0 (after a restart), and not pruning costs
+              -- more than restarting too early.
+              when (pruneDue || restartDue) $ do
+                restart
+                when pruneDue pruneLearned
               when debug checkWatchesInvariant
               nextBranch <- chooseNextBranch
               case nextBranch of
@@ -462,12 +474,13 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise maxGarbage
                   search
 
         restart = do
-          restarts <- incrementAndReadCounter counters Restarts 1
+          incrementCounter counters Restarts 1
           conflicts <- getCounter counters Conflicts
-          writePrimVar nextRestartAtRef (conflicts + 100 * lubyAt restarts)
+          writePrimVar nextRestartAtRef (conflicts + minRestartConflicts)
+          trailHeightBefore <- GrowVec.height trail
           undoTo 0
-          nextPrune <- readPrimVar nextPruneAtRef
-          when (conflicts > nextPrune) pruneLearned
+          trailHeightAfter <- GrowVec.height trail
+          incrementCounter counters RestartUndoneLiterals (trailHeightBefore - trailHeightAfter)
           when debug checkVarHeap
 
         pruneLearned = {-# SCC "pruneLearned" #-} do

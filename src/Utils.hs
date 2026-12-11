@@ -6,6 +6,7 @@ import Control.Monad.Primitive
 import Control.Monad
 import qualified Data.Vector.Unboxed.Mutable as VUM
 import GHC.Stack
+import Data.Bits (countLeadingZeros, finiteBitSize, shiftL)
 
 
 {-# INLINE assert #-}
@@ -30,3 +31,13 @@ modifyAndReadPrimVar ref f = do
   let newVal = f x
   writePrimVar ref newVal
   return newVal
+
+lubyAt :: Int -> Int
+lubyAt i
+  | i <= 0    = error "Index must be >= 1"
+  | i == full = 1 `shiftL` (k - 1)
+  | otherwise = lubyAt (i - (1 `shiftL` (k - 1)) + 1)
+  where
+    -- k is the smallest integer such that 2^k - 1 >= i
+    k    = finiteBitSize i - countLeadingZeros i
+    full = (1 `shiftL` k) - 1

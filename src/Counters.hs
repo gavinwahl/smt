@@ -7,7 +7,7 @@ import qualified Data.Vector.Unboxed.Mutable as VUM
 import Control.Monad
 import Control.Monad.Primitive
 
-data Counter = Restarts | Prunes | Compactions | Conflicts | Decisions | Propagations | LearnedLiterals | MinimizedLearnedLiterals
+data Counter = Restarts | Prunes | Compactions | Conflicts | Decisions | Propagations | LearnedLiterals | MinimizedLearnedLiterals | RestartUndoneLiterals
   deriving (Enum, Bounded, Show)
 
 newtype Counters s = Counters (VUM.MVector s Int)
