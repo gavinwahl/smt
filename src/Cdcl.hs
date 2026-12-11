@@ -1,4 +1,4 @@
-{-# LANGUAGE RecordWildCards, TemplateHaskell #-}
+{-# LANGUAGE RecordWildCards, TemplateHaskell, TypeFamilies, PatternSynonyms, DerivingStrategies #-}
 {-# OPTIONS_GHC -fplugin=Test.Inspection.Plugin #-}
 module Cdcl (cdcl, cdclStats, cdclRup, inspectionTestResult) where
 
@@ -9,9 +9,13 @@ import Control.Monad
 import Data.Primitive.PrimVar
 import Control.Monad.Primitive
 import qualified Data.Vector.Unboxed.Mutable as VUM
+import qualified Data.Vector.Unboxed as VU
+import qualified Data.Vector.Generic as VG
+import qualified Data.Vector.Generic.Mutable as VGM
 import qualified Data.IntSet as IS
 import Test.Inspection
 import Data.Ord
+import Data.Word
 
 import qualified GrowVec
 import Lits
@@ -85,9 +89,9 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise maxGarbage
       incRef :: PrimVar s Double <- newPrimVar 1
       phases <- newVarMap nVars (-1::Int)
       varheap <- VarHeap.new nVars activity
-      seen <- newVarMap nVars False
+      seen <- newVarMap nVars Clear
       learnedBuffer <- GrowVec.new 10
-      removedBuffer <- GrowVec.new 10
+      unmarkBuffer <- GrowVec.new 10
       counters <- makeCounters
       slowLbdAvg <- MovingAverage.new 100_000
       fastLbdAvg <- MovingAverage.new 33
@@ -232,7 +236,7 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise maxGarbage
         checkSeen = do
           forM_ (allVars nVars) $ \v -> do
             flag <- readVarMap seen v
-            assert ("nothing can be left in seen after analysis", v) (not flag)
+            assert ("nothing can be left in seen after analysis", v) $ flag == Clear
 
         dequeue = do
           queueHead <- readPrimVar queueHeadRef
@@ -298,9 +302,9 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise maxGarbage
           let mergeClause clause = do
                 VUM.forM_ clause $ \lit -> do
                   level <- readVarMap varLevel (var lit)
-                  isSeen <- readVarMap seen (var lit)
+                  isSeen <- (Seen ==) <$> readVarMap seen (var lit)
                   unless (level == 0 || isSeen) $ do
-                    writeVarMap seen (var lit) True
+                    writeVarMap seen (var lit) Seen
                     bumpActivity lit
                     if level == currentLevel
                        then modifyPrimVar currentCount (1+)
@@ -310,7 +314,7 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise maxGarbage
               nextSeen (-1) = error "nextSeen ran off the trail"
               nextSeen trailIndex = do
                 lit <- GrowVec.read trail trailIndex
-                isSeen <- readVarMap seen (var lit)
+                isSeen <- (Seen ==) <$> readVarMap seen (var lit)
                 if isSeen
                   then return (trailIndex, lit)
                   else nextSeen (trailIndex - 1)
@@ -324,7 +328,7 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise maxGarbage
                       reason <- readVarMap varReason (var lit)
                       assert "got decision variable in analysis" $ reason /= noClause
                       mergeClause =<< borrowClause db reason
-                      writeVarMap seen (var lit) False
+                      writeVarMap seen (var lit) Clear
                       loop (index - 1)
               postprocessLearned uip = do
                 slice <- GrowVec.tail learnedBuffer
@@ -360,7 +364,7 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise maxGarbage
           MovingAverage.update fastLbdAvg (fromIntegral lbd)
 
           GrowVec.forM_ learnedBuffer $ \lit -> do
-            writeVarMap seen (var lit) False
+            writeVarMap seen (var lit) Clear
 
           when debug $ do
             checkSeen
@@ -368,34 +372,47 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise maxGarbage
 
           return (backjump, lbd)
 
-        minimizeLearned = do
+        minimizeLearned = {-# SCC minimizeLearned #-} do
           let keep index lit = do
                 if index == 0 then
                   return True -- asserting literal is always index 0
                 else do
                   toss <- redundant lit
-                  when toss $ GrowVec.push removedBuffer lit
+                  when toss $ GrowVec.push unmarkBuffer lit
                   return $ not toss
               -- A literal is redundant when it has a reason and every other
-              -- literal of the reason is seen or at level 0. Those literals
-              -- imply it.
+              -- literal of the reason is seen, at level 0, or redundant
+              -- itself. Those literals imply it.
               redundant lit = do
                 reason <- readVarMap varReason (var lit)
                 if reason == noClause then
                   return False
                 else do
                   clause <- borrowClause db reason
-                  vectorAllM marked clause
+                  -- Check all but the first literal, because the implied
+                  -- literal is always first.
+                  vectorAllM marked (VUM.tail clause)
               marked lit = do
-                level <- readVarMap varLevel (var lit)
                 s <- readVarMap seen (var lit)
-                return $ s || level == 0
+                case s of
+                  NotRedundant -> return False
+                  Seen -> return True
+                  Clear -> do
+                    level <- readVarMap varLevel (var lit)
+                    if level == 0
+                      then return True
+                      else do
+                        r <- redundant lit
+                        let status = if r then Seen else NotRedundant
+                        writeVarMap seen (var lit) status
+                        GrowVec.push unmarkBuffer lit
+                        return r
           -- analysis uses learnedBuffer to know what to unmark, so it's our
-          -- responsibility to unmark what we drop.
-          GrowVec.clear removedBuffer
+          -- responsibility to unmark what we drop or mark during minimization.
+          GrowVec.clear unmarkBuffer
           GrowVec.ifilterM keep learnedBuffer
-          GrowVec.forM_ removedBuffer $ \lit -> do
-            writeVarMap seen (var lit) False
+          GrowVec.forM_ unmarkBuffer $ \lit -> do
+            writeVarMap seen (var lit) Clear
 
         checkLearnedClause backjump lbd = do
           learned <- GrowVec.toList learnedBuffer
@@ -536,6 +553,24 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise maxGarbage
       incrementCounter counters Propagations trailHeight
       frozenCounters <- exportCounters counters
       return (model, frozenCounters)
+
+-- This is used both for analysis and minimization. For minimization
+-- Seen/NotRedundant is to cache results for literals that have been visited.
+newtype SeenStatus = SeenStatus Word8
+  deriving Eq
+
+pattern Clear, Seen, NotRedundant :: SeenStatus
+pattern Clear = SeenStatus 0
+pattern Seen = SeenStatus 1
+pattern NotRedundant = SeenStatus 2
+{-# COMPLETE Clear, Seen, NotRedundant #-}
+
+newtype instance VU.MVector s SeenStatus = MV_SeenStatus (VU.MVector s Word8)
+newtype instance VU.Vector    SeenStatus = V_SeenStatus  (VU.Vector Word8)
+deriving newtype instance VGM.MVector VUM.MVector SeenStatus
+deriving newtype instance VG.Vector   VU.Vector   SeenStatus
+instance VU.Unbox SeenStatus
+
 
 inspectionTestResult :: [Result]
 inspectionTestResult = [$(inspectTest $ mkObligation 'cdcl (NoUseOf
