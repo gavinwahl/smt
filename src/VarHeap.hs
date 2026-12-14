@@ -31,10 +31,8 @@ insert h@VarHeap {..} var = do
   alreadyIn <- inHeap h var
   unless alreadyIn $ do
     index <- readPrimVar size
-    VUM.write heap index var
-    writeVarMap positions var index
     modifyPrimVar size (+1)
-    siftUp h index
+    siftUp h var index
 
 pop :: VarHeap s -> ST s (Maybe Var)
 pop h@VarHeap{..} = do
@@ -43,63 +41,81 @@ pop h@VarHeap{..} = do
      then return Nothing
      else do
        top <- VUM.read heap 0
+       newTop <- keyAt h (sz - 1)
        modifyPrimVar size (subtract 1)
-       swap h 0 (sz - 1)
-       siftDown h 0
+       siftDown h newTop 0
        writeVarMap positions top absent
        return $ Just top
 
 bumped :: VarHeap s -> Var -> ST s ()
 bumped h@VarHeap{..} var = do
   index <- readVarMap positions var
-  unless (index == absent) $ siftUp h index
+  unless (index == absent) $ siftUp h var index
 
 inHeap :: VarHeap s -> Var -> ST s Bool
 inHeap VarHeap{..} var = do
   index <- readVarMap positions var
   return $ index /= absent
 
-siftUp :: VarHeap s -> Int -> ST s ()
-siftUp _ 0 = return ()
-siftUp h index = do
-  score <- getScore h index
-  let parent = parentIndex index
-  parentScore <- getScore h parent
-  when (score > parentScore) $ do
-    swap h parent index
-    siftUp h parent
+data Key = Key
+  { keyVar :: !Var
+  , keyScore :: !Double
+  }
 
-siftDown :: VarHeap s -> Int -> ST s ()
-siftDown h@VarHeap{..} start = do
-    score <- getScore h start
+keyAt :: VarHeap s -> Int -> ST s Key
+keyAt VarHeap{..} index = do
+  var <- VUM.read heap index
+  score <- readVarMap activity var
+  return $ Key var score
+
+siftUp :: VarHeap s -> Var -> Int -> ST s ()
+siftUp h@VarHeap{..} var start = do
+    score <- readVarMap activity var
+    let self = Key var score
+    finalPos <- loop self start
+    place h (keyVar self) finalPos
+  where loop !_ 0 = return 0
+        loop !self index = do
+          parent <- keyAt h (parentIndex index)
+          if keyScore self > keyScore parent
+            then do
+              place h (keyVar parent) index
+              loop self (parentIndex index)
+            else
+              return index
+
+siftDown :: VarHeap s -> Key -> Int -> ST s ()
+siftDown h@VarHeap{..} self start = do
     sz <- readPrimVar size
-    loop score sz start
-  where loop score sz index = do
-          let left = leftChildIndex index
-          when (left < sz) $ do
-            (largerIndex, largerScore) <- largerSibling h sz left
-            when (largerScore > score) $ do
-              swap h index largerIndex
-              loop score sz largerIndex
+    finalPos <- loop sz start
+    place h (keyVar self) finalPos
+  where loop sz index
+          | left >= sz = return index
+          | otherwise = do
+              (largerIndex, largerChild) <- largerSibling h sz left
+              if keyScore largerChild > keyScore self
+                then do
+                  place h (keyVar largerChild) index
+                  loop sz largerIndex
+                else
+                  return index
+          where left = leftChildIndex index
 
-largerSibling :: VarHeap s -> Int -> Int -> ST s (Int, Double)
-largerSibling h sz left = do
-    leftScore <- getScore h left
-    if right < sz then do
-      rightScore <- getScore h right
-      if rightScore > leftScore
-         then return (right, rightScore)
-         else return (left, leftScore)
-    else return (left, leftScore)
-  where right = left + 1
+place :: VarHeap s -> Var -> Int -> ST s ()
+place VarHeap{..} var index = do
+  VUM.write heap index var
+  writeVarMap positions var index
 
-swap :: VarHeap s -> Int -> Int -> ST s ()
-swap VarHeap {..} a b = do
-  varA <- VUM.read heap a
-  varB <- VUM.read heap b
-  VUM.swap heap a b
-  writeVarMap positions varA b
-  writeVarMap positions varB a
+largerSibling :: VarHeap s -> Int -> Int -> ST s (Int, Key)
+largerSibling h sz leftIndex = do
+    left <- keyAt h leftIndex
+    if rightIndex < sz then do
+      right <- keyAt h rightIndex
+      if keyScore right > keyScore left
+         then return (rightIndex, right)
+         else return (leftIndex, left)
+    else return (leftIndex, left)
+  where rightIndex = leftIndex + 1
 
 getScore :: VarHeap s -> Int -> ST s Double
 getScore VarHeap{..} index = do
