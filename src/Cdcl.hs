@@ -238,25 +238,18 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise maxGarbage
             flag <- readVarMap seen v
             assert ("nothing can be left in seen after analysis", v) $ flag == Clear
 
-        dequeue = do
+        propagate = do
           queueHead <- readPrimVar queueHeadRef
           trailHeight <- GrowVec.height trail
-          if queueHead < trailHeight then do
-             modifyPrimVar queueHeadRef (+1)
-             val <- GrowVec.read trail queueHead
-             return $ Just val
-          else do
-            return Nothing
-
-        propagate = do
-          pending <- dequeue
-          case pending of
-              Just lit -> do
-                conflict <- falsifyWatches (neg lit)
-                if conflict == noClause
-                  then propagate
-                  else return conflict
-              Nothing -> return noClause
+          if queueHead < trailHeight
+            then do
+              modifyPrimVar queueHeadRef (+1)
+              lit <- GrowVec.read trail queueHead
+              conflict <- falsifyWatches (neg lit)
+              if conflict == noClause
+                then propagate
+                else return conflict
+            else return noClause
 
         undoTo :: Int -> ST s ()
         undoTo toLevel = {-# SCC "undoTo" #-} do
