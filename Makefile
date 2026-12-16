@@ -8,6 +8,9 @@ PROF = --enable-profiling --profiling-detail=none \
 #   make test MATCH='/CDCL/rup refutation/' SEED=1956039130
 HSPEC = $(if $(MATCH),--match "$(MATCH)") $(if $(SEED),--seed $(SEED))
 
+# PERF=0 is the same as leaving PERF out.
+PERF_RUNS = $(filter-out 0,$(PERF))
+
 .PHONY: build test sat prof prof-test bench bench-save prof-bench bench-fetch
 
 build:
@@ -17,8 +20,16 @@ test:
 	cabal test --test-show-details=direct --test-options='$(HSPEC)'
 
 # make sat FILE=puzzle.cnf
+# make sat FILE=puzzle.cnf PERF=5    perf stat over 5 runs in place of time
+# make sat FILE=puzzle.cnf PERF=5 PERF_FLAGS="-e L1-dcache-load-misses:u"
+# perf estimates the counts when it is given more events than the CPU has
+# counters.
+PERF_EVENTS = instructions:u,cycles:u,branch-misses:u,cache-misses:u
+PERF_STAT = perf stat -r $(PERF_RUNS) --table -e $(PERF_EVENTS) $(PERF_FLAGS)
+
 sat:
-	cabal run -v0 exe:sat -- $(FILE); rc=$$?; [ $$rc -eq 10 ] || [ $$rc -eq 20 ]
+	cabal build -v0 exe:sat
+	BIN=$$(cabal list-bin exe:sat); $(if $(PERF_RUNS),$(PERF_STAT),time) $$BIN $(FILE); rc=$$?; [ $$rc -eq 10 ] || [ $$rc -eq 20 ]
 
 # make prof FILE=puzzle.cnf
 # Writes sat.prof.
@@ -43,7 +54,7 @@ prof-test:
 # minisat's propagations per second.
 TIER = quick
 BENCH = bench/run.py $$(cabal list-bin exe:sat) $(TIER) \
-        $(if $(LIMIT),--limit $(LIMIT)) $(if $(PERF),--perf) \
+        $(if $(LIMIT),--limit $(LIMIT)) $(if $(PERF_RUNS),--perf) \
         $(if $(SHUFFLES),--shuffles $(SHUFFLES))
 
 bench:
