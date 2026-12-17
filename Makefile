@@ -16,8 +16,12 @@ PERF_RUNS = $(filter-out 0,$(PERF))
 build:
 	cabal build all
 
+# GHC does not recompile a module when -fcheck-prim-bounds changes.
+# Each build directory is used either always with it or never.
+CHECK_BOUNDS = --ghc-options=-fcheck-prim-bounds --constraint='vector +unsafechecks'
+
 test:
-	cabal test --test-show-details=direct --test-options='$(HSPEC)'
+	cabal test $(CHECK_BOUNDS) --builddir=dist-checked --test-show-details=direct --test-options='$(HSPEC)'
 
 # make sat FILE=puzzle.cnf
 # make sat FILE=puzzle.cnf PERF=5    perf stat over 5 runs in place of time
@@ -38,7 +42,7 @@ prof:
 
 # Runs the tests with a stack trace for every exception raised.
 prof-test:
-	cabal test $(PROF) --test-show-details=direct --test-options='$(HSPEC) +RTS -xc -RTS'
+	cabal test $(PROF) $(CHECK_BOUNDS) --builddir=dist-prof-checked --test-show-details=direct --test-options='$(HSPEC) +RTS -xc -RTS'
 
 # make bench              the quick tier
 # make bench TIER=long    the long tier

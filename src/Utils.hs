@@ -4,7 +4,7 @@ import Data.Primitive.PrimVar
 import Data.Primitive.Types
 import Control.Monad.Primitive
 import Control.Monad
-import qualified Data.Vector.Unboxed.Mutable as VUM
+import Data.Vector.Primitive.Mutable qualified as VPM
 import GHC.Stack
 import Data.Bits (countLeadingZeros, finiteBitSize, shiftL)
 
@@ -14,12 +14,12 @@ assert :: (HasCallStack, Show a, Monad m) => a -> Bool -> m ()
 assert reason cond = unless cond (error $ show reason)
 
 {-# INLINE vectorAllM #-}
-vectorAllM :: (PrimMonad m, VUM.Unbox a) => (a -> m Bool) -> VUM.MVector (PrimState m) a -> m Bool
-vectorAllM predicate vector = loop (VUM.length vector)
+vectorAllM :: (PrimMonad m, Prim a) => (a -> m Bool) -> VPM.MVector (PrimState m) a -> m Bool
+vectorAllM predicate vector = loop (VPM.length vector)
   where
     loop 0 = return True
     loop n = do
-      satisfied <- predicate =<< VUM.read vector (n - 1)
+      satisfied <- predicate =<< VPM.read vector (n - 1)
       if satisfied
         then loop (n - 1)
         else return False

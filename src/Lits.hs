@@ -1,57 +1,43 @@
-{-# LANGUAGE DerivingVia, TypeFamilies #-}
+{-# LANGUAGE DerivingVia #-}
 
 module Lits (
   Lit, Var, fromDimacs, toDimacs, var, neg, sign, positive, VarMap, newVarMap,
   readVarMap, writeVarMap, modifyVarMap, LitMap, newLitMap, atLit, allVars,
   ifoldVarsM', foldLitsM', litMapToList, withSign, varMapToList, forLitsM_,
-  litValue, VU.MVector(MV_Lit)
+  litValue, asLits, asInt32s
 ) where
 
 import Control.Monad.ST
-import qualified Data.Vector.Generic as VG
-import qualified Data.Vector.Generic.Mutable as VGM
 import qualified Data.Vector.Strict as V
-import qualified Data.Vector.Unboxed as VU
-import qualified Data.Vector.Unboxed.Mutable as VUM
+import Data.Vector.Primitive.Mutable qualified as VPM
+import Data.Primitive.Types
+import Int32Stored
 import Data.Int
 import Data.Bits
 
 -- A variable is a positive Int.
 newtype Var = Var Int
   deriving newtype (Eq, Ord, Show)
-  deriving (VU.Unbox, VGM.MVector VU.MVector, VG.Vector VU.Vector)
-    via VU.As Var Int32
+  deriving Prim via Int32Stored
 
 -- A literal is stored as 2*v for positive and 2*v+1 for negative.
 newtype Lit = Lit Int
   deriving newtype (Eq, Ord)
-  deriving (VU.Unbox, VGM.MVector VU.MVector, VG.Vector VU.Vector)
-    via VU.As Lit Int32
+  deriving Prim via Int32Stored
+-- These are unboxed and stored as Int32 for memory/cache efficiency, but
+-- left as Int for handling because GHC narrows/widens Int32 to Int for
+-- any operation on them.
+
+-- | The same elements as literals.
+asLits :: VPM.MVector s Int32 -> VPM.MVector s Lit
+asLits = VPM.unsafeCast
+
+-- | The same elements as stored.
+asInt32s :: VPM.MVector s Lit -> VPM.MVector s Int32
+asInt32s = VPM.unsafeCast
 
 instance Show Lit where
   show l = show $ toDimacs l
-
--- These are unboxed and stored as Int32 for memory/cache efficiency, but left
--- as Int for handling because GHC narrows/widens Int32 to Int for any
--- operation on them.
-instance VU.IsoUnbox Lit Int32 where
-  {-# INLINE toURepr #-}
-  toURepr (Lit l) = fromIntegral l
-  {-# INLINE fromURepr #-}
-  fromURepr l = Lit $ fromIntegral l
-
-instance VU.IsoUnbox Var Int32 where
-  {-# INLINE toURepr #-}
-  toURepr (Var v) = fromIntegral v
-  {-# INLINE fromURepr #-}
-  fromURepr v = Var $ fromIntegral v
-
-newtype instance VU.MVector s Lit = MV_Lit (VU.MVector s Int32)
-newtype instance VU.Vector    Lit = V_Lit  (VU.Vector Int32)
-
-newtype instance VU.MVector s Var = MV_Var (VU.MVector s Int32)
-newtype instance VU.Vector    Var = V_Var  (VU.Vector Int32)
-
 
 {-# INLINE fromDimacs #-}
 fromDimacs :: Int -> Lit
@@ -88,34 +74,34 @@ litValue (Lit l) v = (v `xor` mask) - mask
   where mask = negate (l .&. 1)   -- 0 for a positive literal, -1 for a negative one
 
 -- A mutable array with one element per variable.
-newtype VarMap s a = VarMap (VUM.MVector s a)
+newtype VarMap s a = VarMap (VPM.MVector s a)
 
 {-# INLINE newVarMap #-}
-newVarMap :: VUM.Unbox a => Int -> a -> ST s (VarMap s a)
-newVarMap nVars x = VarMap <$> VUM.replicate (nVars + 1) x -- variables start at 1, so slot 0 is unused
+newVarMap :: Prim a => Int -> a -> ST s (VarMap s a)
+newVarMap nVars x = VarMap <$> VPM.replicate (nVars + 1) x -- variables start at 1, so slot 0 is unused
 
 {-# INLINE readVarMap #-}
-readVarMap :: VUM.Unbox a => VarMap s a -> Var -> ST s a
-readVarMap (VarMap vec) (Var v) = VUM.read vec v
+readVarMap :: Prim a => VarMap s a -> Var -> ST s a
+readVarMap (VarMap vec) (Var v) = VPM.read vec v
 
 {-# INLINE writeVarMap #-}
-writeVarMap :: VUM.Unbox a => VarMap s a -> Var -> a -> ST s ()
-writeVarMap (VarMap vec) (Var v) = VUM.write vec v
+writeVarMap :: Prim a => VarMap s a -> Var -> a -> ST s ()
+writeVarMap (VarMap vec) (Var v) = VPM.write vec v
 
 {-# INLINE modifyVarMap #-}
-modifyVarMap :: VUM.Unbox a => VarMap s a -> (a -> a) -> Var -> ST s ()
-modifyVarMap (VarMap vec) f (Var v) = VUM.modify vec f v
+modifyVarMap :: Prim a => VarMap s a -> (a -> a) -> Var -> ST s ()
+modifyVarMap (VarMap vec) f (Var v) = VPM.modify vec f v
 
 {-# INLINE allVars #-}
 allVars :: Int -> [Var]
 allVars nVars = map Var [1..nVars]
 
 {-# INLINE ifoldVarsM' #-}
-ifoldVarsM' :: VUM.Unbox a => (b -> Var -> a -> ST s b) -> b -> VarMap s a -> ST s b
-ifoldVarsM' f b (VarMap vec) = VUM.ifoldM' (\acc i x -> f acc (Var (i + 1)) x) b (VUM.drop 1 vec)
+ifoldVarsM' :: Prim a => (b -> Var -> a -> ST s b) -> b -> VarMap s a -> ST s b
+ifoldVarsM' f b (VarMap vec) = VPM.ifoldM' (\acc i x -> f acc (Var (i + 1)) x) b (VPM.drop 1 vec)
 
-varMapToList :: VUM.Unbox a => VarMap s a -> ST s [a]
-varMapToList (VarMap vec) = VUM.foldr (:) [] vec
+varMapToList :: Prim a => VarMap s a -> ST s [a]
+varMapToList (VarMap vec) = VPM.foldr (:) [] vec
 
 -- An immutable array with one element per literal.
 newtype LitMap a = LitMap (V.Vector a)
@@ -133,7 +119,7 @@ litIndex :: Lit -> Int
 litIndex (Lit l) = l
 
 {-# INLINE foldLitsM' #-}
-foldLitsM' :: (Monad m, VUM.Unbox a) => (a -> b -> m a) -> a -> LitMap b -> m a
+foldLitsM' :: (Monad m) => (a -> b -> m a) -> a -> LitMap b -> m a
 foldLitsM' f b (LitMap vec) = V.foldM' f b vec
 
 {-# INLINE forLitsM_ #-}

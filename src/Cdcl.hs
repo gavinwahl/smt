@@ -1,4 +1,4 @@
-{-# LANGUAGE RecordWildCards, TemplateHaskell, TypeFamilies, PatternSynonyms, DerivingStrategies #-}
+{-# LANGUAGE RecordWildCards, TemplateHaskell, PatternSynonyms #-}
 {-# OPTIONS_GHC -fplugin=Test.Inspection.Plugin #-}
 module Cdcl (cdcl, cdclStats, cdclRup, inspectionTestResult) where
 
@@ -8,10 +8,8 @@ import Data.STRef
 import Control.Monad
 import Data.Primitive.PrimVar
 import Control.Monad.Primitive
-import qualified Data.Vector.Unboxed.Mutable as VUM
-import qualified Data.Vector.Unboxed as VU
-import qualified Data.Vector.Generic as VG
-import qualified Data.Vector.Generic.Mutable as VGM
+import Data.Vector.Primitive.Mutable qualified as VPM
+import Data.Primitive.Types
 import qualified Data.IntSet as IS
 import Test.Inspection
 import Data.Ord
@@ -30,9 +28,9 @@ buildWatches :: (PrimMonad m) => Int -> ClauseDB (PrimState m) -> m (LitMap (Gro
 buildWatches nVars db = do
   watches <- newLitMap nVars (GrowVec.new @_ @ClauseIdx 3)
   forClausesM_ db $ \c _ clause ->
-    when (VUM.length clause >= 2) $ do
-      lit1 <- VUM.unsafeRead clause 0
-      lit2 <- VUM.unsafeRead clause 1
+    when (VPM.length clause >= 2) $ do
+      lit1 <- VPM.unsafeRead clause 0
+      lit2 <- VPM.unsafeRead clause 1
       GrowVec.push (watches `atLit` lit1) c
       GrowVec.push (watches `atLit` lit2) c
   return watches
@@ -127,9 +125,9 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise maxGarbage
             -- Return the index (or noReplacement) of a true or unassigned
             -- literal to replace falseLit
             findReplacement clause = do
-              let loop idx | idx == VUM.length clause = return noReplacement
+              let loop idx | idx == VPM.length clause = return noReplacement
                            | otherwise = do
-                               litVal <- literalValue =<< VUM.read clause idx
+                               litVal <- literalValue =<< VPM.read clause idx
                                if litVal == -1
                                  then loop $ idx + 1
                                  else return idx
@@ -145,9 +143,9 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise maxGarbage
             visitClause :: ClauseIdx -> ST s Bool
             visitClause c = do
               clause <- borrowClause db c
-              first <- VUM.read clause 0
-              when (first == falseLit) $ VUM.swap clause 0 1
-              otherLit <- VUM.read clause 0
+              first <- VPM.read clause 0
+              when (first == falseLit) $ VPM.swap clause 0 1
+              otherLit <- VPM.read clause 0
               otherVal <- literalValue otherLit
               if otherVal == 1 then
                 return keepWatch
@@ -159,9 +157,9 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise maxGarbage
                     else writePrimVar conflictRef c
                   return keepWatch
                 else do
-                  newWatch <- VUM.read clause replacement
+                  newWatch <- VPM.read clause replacement
                   GrowVec.push (watches `atLit` newWatch) c
-                  VUM.swap clause replacement 1
+                  VPM.swap clause replacement 1
                   return dropWatch
             walk :: ClauseIdx -> ST s Bool
             walk c = do
@@ -177,7 +175,7 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise maxGarbage
         checkReasonInvariant conflict = do
           when (conflict /= noClause) $ do
             clause <- borrowClause db conflict
-            VUM.forM_ clause $ \lit -> do
+            VPM.forM_ clause $ \lit -> do
               val <- literalValue lit
               assert "falsified clause must have all false literals" (val == -1)
           t <- GrowVec.toList trail
@@ -194,9 +192,9 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise maxGarbage
               deleted <- isClauseDeleted db reason
               unless deleted $ do
                 clause <- borrowClause db reason
-                firstLit <- VUM.read clause 0
+                firstLit <- VPM.read clause 0
                 assert "trail reason must be first literal" (firstLit == lit)
-                VUM.forM_ clause $ \l -> do
+                VPM.forM_ clause $ \l -> do
                   val <- literalValue l
                   assert "must be false" (l == lit || val == -1)
 
@@ -204,10 +202,10 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise maxGarbage
         checkWatchesInvariant = do
           size2ClauseCountRef <- newPrimVar (0::Int)
           forClausesM_ db $ \c _ clause ->
-            when (VUM.length clause >= 2) $ do
+            when (VPM.length clause >= 2) $ do
               modifyPrimVar size2ClauseCountRef (+1)
-              lit1 <- VUM.read clause 0
-              lit2 <- VUM.read clause 1
+              lit1 <- VPM.read clause 0
+              lit2 <- VPM.read clause 1
               lit1Val <- literalValue lit1
               lit2Val <- literalValue lit2
               lit1Watches <- GrowVec.toList (watches `atLit` lit1)
@@ -293,7 +291,7 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise maxGarbage
           currentLevel <- GrowVec.height stack
           currentCount <- newPrimVar (0::Int)
           let mergeClause clause = do
-                VUM.forM_ clause $ \lit -> do
+                VPM.forM_ clause $ \lit -> do
                   level <- readVarMap varLevel (var lit)
                   isSeen <- (Seen ==) <$> readVarMap seen (var lit)
                   unless (level == 0 || isSeen) $ do
@@ -330,7 +328,7 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise maxGarbage
                       if level > highestLevel
                        then return (level, index, IS.insert level set)
                        else return (highestLevel, highestIndex, IS.insert level set)
-                (backjump, index, levelSet) <- VUM.ifoldM' step (0, 0, IS.empty) slice
+                (backjump, index, levelSet) <- VPM.ifoldM' step (0, 0, IS.empty) slice
                 GrowVec.write learnedBuffer 0 (neg uip)
                 when (index > 0) $ GrowVec.swap learnedBuffer 1 (index + 1)
                 return (backjump, 1 + IS.size levelSet)
@@ -384,7 +382,7 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise maxGarbage
                   clause <- borrowClause db reason
                   -- Check all but the first literal, because the implied
                   -- literal is always first.
-                  vectorAllM marked (VUM.tail clause)
+                  vectorAllM marked (VPM.tail clause)
               marked lit = do
                 s <- readVarMap seen (var lit)
                 case s of
@@ -513,9 +511,9 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise maxGarbage
             compactDb db clauseMoved
 
         clauseMoved old new clauseSlice = do
-          when (VUM.length clauseSlice >= 2) $ do
-            watchedLit1 <- VUM.read clauseSlice 0
-            watchedLit2 <- VUM.read clauseSlice 1
+          when (VPM.length clauseSlice >= 2) $ do
+            watchedLit1 <- VPM.read clauseSlice 0
+            watchedLit2 <- VPM.read clauseSlice 1
             replaceWatch old new (watches `atLit` watchedLit1)
             replaceWatch old new (watches `atLit` watchedLit2)
 
@@ -550,19 +548,13 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise maxGarbage
 -- This is used both for analysis and minimization. For minimization
 -- Seen/NotRedundant is to cache results for literals that have been visited.
 newtype SeenStatus = SeenStatus Word8
-  deriving Eq
+  deriving (Eq, Prim)
 
 pattern Clear, Seen, NotRedundant :: SeenStatus
 pattern Clear = SeenStatus 0
 pattern Seen = SeenStatus 1
 pattern NotRedundant = SeenStatus 2
 {-# COMPLETE Clear, Seen, NotRedundant #-}
-
-newtype instance VU.MVector s SeenStatus = MV_SeenStatus (VU.MVector s Word8)
-newtype instance VU.Vector    SeenStatus = V_SeenStatus  (VU.Vector Word8)
-deriving newtype instance VGM.MVector VUM.MVector SeenStatus
-deriving newtype instance VG.Vector   VU.Vector   SeenStatus
-instance VU.Unbox SeenStatus
 
 
 inspectionTestResult :: [Result]

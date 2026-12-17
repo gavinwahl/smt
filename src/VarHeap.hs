@@ -3,7 +3,7 @@ module VarHeap (
   VarHeap, new, insert, pop, bumped, inHeap, heapCheck
 ) where
 
-import qualified Data.Vector.Unboxed.Mutable as VUM
+import qualified Data.Vector.Primitive.Mutable as VPM
 import Control.Monad.ST
 import Data.Primitive.PrimVar
 import Control.Monad
@@ -13,7 +13,7 @@ import Lits hiding (var)
 
 
 data VarHeap s = VarHeap
-  { heap:: !(VUM.MVector s Var)
+  { heap:: !(VPM.MVector s Var)
   , positions:: !(VarMap s Int)
   , activity:: !(VarMap s Double)
   , size:: !(PrimVar s Int)
@@ -21,7 +21,7 @@ data VarHeap s = VarHeap
 
 new :: Int -> VarMap s Double -> ST s (VarHeap s)
 new nVars activity = do
-  heap <- VUM.new nVars
+  heap <- VPM.new nVars
   positions <- newVarMap nVars absent
   size <- newPrimVar 0
   return VarHeap { ..}
@@ -40,7 +40,7 @@ pop h@VarHeap{..} = do
   if sz == 0
      then return Nothing
      else do
-       top <- VUM.read heap 0
+       top <- VPM.read heap 0
        newTop <- keyAt h (sz - 1)
        modifyPrimVar size (subtract 1)
        siftDown h newTop 0
@@ -64,7 +64,7 @@ data Key = Key
 
 keyAt :: VarHeap s -> Int -> ST s Key
 keyAt VarHeap{..} index = do
-  var <- VUM.read heap index
+  var <- VPM.read heap index
   score <- readVarMap activity var
   return $ Key var score
 
@@ -103,7 +103,7 @@ siftDown h@VarHeap{..} self start = do
 
 place :: VarHeap s -> Var -> Int -> ST s ()
 place VarHeap{..} var index = do
-  VUM.write heap index var
+  VPM.write heap index var
   writeVarMap positions var index
 
 largerSibling :: VarHeap s -> Int -> Int -> ST s (Int, Key)
@@ -119,7 +119,7 @@ largerSibling h sz leftIndex = do
 
 getScore :: VarHeap s -> Int -> ST s Double
 getScore VarHeap{..} index = do
-  var <- VUM.read heap index
+  var <- VPM.read heap index
   readVarMap activity var
 
 parentIndex :: Int -> Int
@@ -136,15 +136,15 @@ heapCheck h@VarHeap {..} = do
     score <- getScore h index
     parentScore <- getScore h (parentIndex index)
     assert "Parent score must be greater than or equal to its children" $ score <= parentScore
-    p <- VUM.read heap index
+    p <- VPM.read heap index
     pos <- readVarMap positions p
     assert ("positions[heap[index]] == index", pos, index) $ pos == index
 
-  forM_ (allVars $ VUM.length heap) $ \var -> do
+  forM_ (allVars $ VPM.length heap) $ \var -> do
     index <- readVarMap positions var
     when (index /= absent) $ do
       assert "Var goes off the end" $ index < sz
-      heapVar <- VUM.read heap index
+      heapVar <- VPM.read heap index
       assert ("heap[positions[var]] == var", heapVar, var) $ heapVar == var
 
 absent :: Int

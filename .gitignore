@@ -1,6 +1,8 @@
 dist-newstyle/
 dist-prof/
 dist-ticky/
+dist-prof-checked/
+dist-checked/
 *.prof
 bench/big/*/*.cnf
 bench/huge/*/*.cnf
