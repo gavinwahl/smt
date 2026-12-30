@@ -16,6 +16,10 @@ For each file it prints:
   Mprops/s       millions of literals assigned per second of wall-clock
                  time. The time includes loading the file.
   minisat        the same for minisat
+and with --shuffles:
+  solved         the runs that finished, of the runs made
+  spread         the largest conflict count of those runs divided by the
+                 smallest
 and with --perf:
   ins (G)        billions of instructions
   ins/cycle      instructions per cycle
@@ -34,8 +38,9 @@ The order of the literals in a clause changes the search. The same clauses
 in another order can take half or twice the conflicts. With --shuffles N,
 the solver runs N times on each file, each time with the literals of every
 clause in a different random order, and each number printed is the
-geometric mean of the N runs. Peak memory is the largest of them. A file
-times out if any of its runs does. The orders are the same in every run of
+geometric mean of the runs that finished. Peak memory is the largest of
+them. A file is in the means and in the baseline only if every run
+finished. The orders are the same in every run of
 this script, so two solvers are compared on the same N files. Use it to
 compare changes to the search: restarts, decisions, clause learning and
 deletion. A change that leaves the conflicts of every file as they were
@@ -48,8 +53,9 @@ does: 0.2% against up to 4%. Two runs of the same search differ by under
 0.1% in instructions.
 
 Compare the geometric means, not single files. A change in decision order
-moves individual files by tens of percent in either direction. The means
-leave out the satisfiable files, which move far more than that.
+moves individual files by tens of percent in either direction. The
+satisfiable files have means of their own, because most of them move far
+more than that.
 
 A timeout is a result, not a failure, unless the baseline solved that file.
 A wrong answer is always a failure.
@@ -65,12 +71,19 @@ Sources:
   mul-succ-N             generators/mul_succ.py: (x + 1) * y = x * y + y
   barrel, queueinvar,    Biere et al., bounded model checking examples
   longmult               https://www.cs.cmu.edu/~modelcheck/bmc/bmc-benchmarks.html
+  bmc-ibm-12             Strichman, bounded model checking instances in SATLIB
+                         https://www.cs.ubc.ca/~hoos/SATLIB/benchm.html
+  hanoi5                 Selman, towers of Hanoi, from the DIMACS instances in
+                         SATLIB
+  aprove09-N             SAT Competition 2009, AProVE09-N.cnf,
+                         https://benchmark-database.de
   pipeN                  Velev, pipe_unsat_1.0 (Npipe_k)
                          https://cs.ubc.ca/~hoos/SATLIB/I-Velev03/index.htm
   uf150, uuf150          SATLIB uniform random 3-SAT
-  the big and huge       SAT Competition instances from
-  tiers                  https://benchmark-database.de, downloaded with
-                         make bench-fetch TIER=big and TIER=huge
+  the big, huge and      SAT Competition instances from
+  unsolved tiers         https://benchmark-database.de, downloaded with
+                         make bench-fetch TIER=big, TIER=huge and
+                         TIER=unsolved
   rand200, rand225       random 3-SAT at 4.26 clauses per variable
 """
 
@@ -107,6 +120,10 @@ class Measurement:
     instructions: int | None
     l2_misses: int | None
     counters: dict[str, int] = field(default_factory=dict)
+    # A mean of several runs has their number and the largest conflict count
+    # among them divided by the smallest.
+    runs: int = 1
+    spread: float | None = None
 
 
 def l2_miss_event():
@@ -226,13 +243,17 @@ def write_shuffle(file, seed, path):
 
 
 def mean_measurement(measurements):
-    """Returns a Measurement with the geometric mean of each count and the largest peak memory."""
+    """
+    Returns a Measurement with the geometric mean of each count, the largest
+    peak memory, the number of measurements and the spread of their conflicts.
+    """
     def mean(values):
         if None in values:
             return None
         # A conflict count can be 0. The floor keeps its logarithm defined.
         return round(geometric_mean([max(value, 1) for value in values]))
 
+    conflicts = [m.counters.get("Conflicts") for m in measurements]
     return Measurement(
         ms=mean([m.ms for m in measurements]),
         cycles=mean([m.cycles for m in measurements]),
@@ -243,23 +264,28 @@ def mean_measurement(measurements):
             name: mean([m.counters.get(name) for m in measurements])
             for name in measurements[0].counters
         },
+        runs=len(measurements),
+        spread=None if None in conflicts else max(*conflicts, 1) / max(min(conflicts), 1),
     )
 
 
 def measure_shuffles(command, file, expected, limit, work, l2_misses, shuffles):
     """
-    Returns the mean Measurement of a command on that many shuffles of a file.
-    Returns "timeout" or "wrong" if any run did.
+    Runs a command on that many shuffles of a file.
+    Returns the mean Measurement of the runs that finished.
+    Returns "timeout" if none did.
+    Returns "wrong" if any run exited with a status other than the expected one.
     """
     shuffle = work / "shuffle.cnf"
     measurements = []
     for index in range(shuffles):
         write_shuffle(file, f"{file.stem} {index}", shuffle)
         result = measure(command, shuffle, expected, limit, work, l2_misses)
-        if not isinstance(result, Measurement):
-            return result
-        measurements.append(result)
-    return mean_measurement(measurements)
+        if result == "wrong":
+            return "wrong"
+        if result != "timeout":
+            measurements.append(result)
+    return mean_measurement(measurements) if measurements else "timeout"
 
 
 class Minisat:
@@ -292,7 +318,7 @@ class Minisat:
         return number(saved["ms"]), number(saved["propagations"])
 
 
-def columns(perf):
+def columns(perf, shuffles):
     """Returns (header, width, cell) for each column. cell takes (result, before, minisat), minisat being (ms, propagations)."""
     def solved(cell):
         return lambda result, before, minisat: cell(result, before, minisat) if isinstance(result, Measurement) else "-"
@@ -316,6 +342,11 @@ def columns(perf):
         ("Mprops/s", 9, solved(lambda r, b, m: ratio(r.counters.get("Propagations"), max(r.ms, 1), scale=1e-3))),
         ("minisat", 8, solved(lambda r, b, m: ratio(m[1], m[0] and max(m[0], 1), scale=1e-3))),
     ]
+    if shuffles:
+        shown += [
+            ("solved", 8, lambda r, b, m: f"{r.runs if isinstance(r, Measurement) else 0}/{shuffles}"),
+            ("spread", 8, solved(lambda r, b, m: ratio(r.spread, 1))),
+        ]
     if perf:
         shown += [
             ("ins (G)", 9, solved(lambda r, b, m: ratio(r.instructions, 1e9, digits=3))),
@@ -328,7 +359,7 @@ def columns(perf):
 def main():
     parser = argparse.ArgumentParser(description="Benchmark a SAT solver against a saved baseline.")
     parser.add_argument("solver")
-    parser.add_argument("tier", help="a directory under bench/: quick, long, big or huge")
+    parser.add_argument("tier", help="a directory under bench/: quick, long, big, huge or unsolved")
     parser.add_argument("--save", action="store_true", help="make this run the baseline")
     parser.add_argument("--perf", action="store_true", help="show instruction and cache miss columns")
     parser.add_argument("--limit", type=int, default=120, help="seconds allowed per file (default 120)")
@@ -345,13 +376,19 @@ def main():
     files += [(file, SATISFIABLE) for file in sorted((bench / args.tier / "sat").glob("*.cnf"))]
     if not files:
         sys.exit(f"no .cnf files in {bench / args.tier}")
-    shown = columns(args.perf)
+    shown = columns(args.perf, args.shuffles)
 
     print(f"{'':<20}" + "".join(f"{header:>{width}}" for header, width, _ in shown))
 
     failed = False
+    runs = args.shuffles or 1
+    solved_runs = 0
     solved_ms = []
-    speedups, conflict_ratios, slowdowns = [], [], []
+    # The time to find a model depends on luck in the search, so the
+    # satisfiable files have means of their own.
+    speedups = {UNSATISFIABLE: [], SATISFIABLE: []}
+    conflict_ratios = {UNSATISFIABLE: [], SATISFIABLE: []}
+    slowdowns = {UNSATISFIABLE: [], SATISFIABLE: []}
     saved = {}
     with tempfile.TemporaryDirectory() as work:
         work = Path(work)
@@ -368,35 +405,38 @@ def main():
 
             if result == "wrong":
                 failed = True
-            elif result == "timeout":
+                continue
+            finished = result.runs if isinstance(result, Measurement) else 0
+            solved_runs += finished
+            if finished:
+                solved_ms.append(result.ms)
+            if finished < runs:
                 failed = failed or (before is not None and before["ms"] != "timeout")
                 saved[name] = {"name": name, "ms": "timeout", "cycles": "-", "kilobytes": "-", "conflicts": "-"}
-            else:
-                conflicts = result.counters.get("Conflicts")
-                saved[name] = {
-                    "name": name, "ms": result.ms, "cycles": result.cycles, "kilobytes": result.kilobytes,
-                    "conflicts": "-" if conflicts is None else conflicts,
-                }
-                solved_ms.append(result.ms)
-                # The time to find a model depends on luck in the search, so
-                # the means cover the unsatisfiable files only.
-                if expected == UNSATISFIABLE:
-                    before_cycles = number(before["cycles"]) if before else None
-                    before_conflicts = number(before["conflicts"]) if before else None
-                    if result.cycles and before_cycles:
-                        speedups.append(before_cycles / result.cycles)
-                    if conflicts and before_conflicts:
-                        conflict_ratios.append(conflicts / before_conflicts)
-                    if minisat_ms is not None:
-                        slowdowns.append(max(result.ms, 1) / max(minisat_ms, 1))
+                continue
+            conflicts = result.counters.get("Conflicts")
+            saved[name] = {
+                "name": name, "ms": result.ms, "cycles": result.cycles, "kilobytes": result.kilobytes,
+                "conflicts": "-" if conflicts is None else conflicts,
+            }
+            before_cycles = number(before["cycles"]) if before else None
+            before_conflicts = number(before["conflicts"]) if before else None
+            if result.cycles and before_cycles:
+                speedups[expected].append(before_cycles / result.cycles)
+            if conflicts and before_conflicts:
+                conflict_ratios[expected].append(conflicts / before_conflicts)
+            if minisat_ms is not None:
+                slowdowns[expected].append(max(result.ms, 1) / max(minisat_ms, 1))
 
-    print(f"\nsolved {len(solved_ms)} of {len(files)} in {sum(solved_ms) / 1000:.3f} seconds")
-    if speedups:
-        print(f"speedup over baseline, geometric mean of unsat: {geometric_mean(speedups):.2f}")
-    if conflict_ratios:
-        print(f"conflicts over baseline, geometric mean of unsat: {geometric_mean(conflict_ratios):.2f}")
-    if slowdowns:
-        print(f"times slower than minisat, geometric mean of unsat: {geometric_mean(slowdowns):.1f}")
+    print(f"\nsolved {solved_runs} of {len(files) * runs}{' runs' if args.shuffles else ''} in {sum(solved_ms) / 1000:.3f} seconds")
+    for title, ratios, digits in (
+        ("speedup over baseline", speedups, 2),
+        ("conflicts over baseline", conflict_ratios, 2),
+        ("times slower than minisat", slowdowns, 1),
+    ):
+        for expected, kind in ((UNSATISFIABLE, "unsat"), (SATISFIABLE, "sat")):
+            if ratios[expected]:
+                print(f"{title}, geometric mean of {kind}: {geometric_mean(ratios[expected]):.{digits}f}")
 
     if args.save:
         write_table(baseline_path, BASELINE_COLUMNS, saved)

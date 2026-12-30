@@ -6,3 +6,4 @@ dist-checked/
 *.prof
 bench/big/*/*.cnf
 bench/huge/*/*.cnf
+bench/unsolved/*/*.cnf

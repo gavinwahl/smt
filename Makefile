@@ -48,6 +48,8 @@ prof-test:
 # make bench TIER=long    the long tier
 # make bench TIER=big     the big tier, after make bench-fetch TIER=big
 # make bench TIER=huge    the huge tier, after make bench-fetch TIER=huge
+# make bench TIER=unsolved  the unsolved tier, after make bench-fetch
+#                         TIER=unsolved
 # make bench LIMIT=300    seconds allowed per file
 # make bench PERF=1       also shows instructions and cache misses
 # make bench SHUFFLES=3   the mean of 3 runs of each file, each with the
@@ -66,7 +68,8 @@ bench:
 	$(BENCH)
 
 # make bench-fetch TIER=big
-# Downloads the big or the huge tier. Their files are not in the repository.
+# Downloads the big, huge or unsolved tier. Their files are not in the
+# repository.
 bench-fetch:
 	bench/fetch.py $(TIER)
 
