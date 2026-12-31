@@ -106,6 +106,7 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise maxGarbage
           GrowVec.height stack >>= writeVarMap varLevel (var lit)
           writeVarMap varReason (var lit) reason
           GrowVec.push trail lit
+        {-# INLINE assign #-}
 
         falsifyWatches :: Lit -> ST s ClauseIdx
         falsifyWatches falseLit = {-# SCC falsifyWatches #-} do
