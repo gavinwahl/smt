@@ -22,28 +22,20 @@ import qualified VarHeap
 import Utils
 import Counters
 import qualified MovingAverage
+import qualified Watches
+import Watches (Watches)
 
 
-buildWatches :: (PrimMonad m) => Int -> ClauseDB (PrimState m) -> m (LitMap (GrowVec.GrowVec (PrimState m) ClauseIdx))
+buildWatches :: (PrimMonad m) => Int -> ClauseDB (PrimState m) -> m (Watches (PrimState m))
 buildWatches nVars db = do
-  watches <- newLitMap nVars (GrowVec.new @_ @ClauseIdx 3)
+  watches <- Watches.new nVars
   forClausesM_ db $ \c _ clause ->
     when (VPM.length clause >= 2) $ do
       lit1 <- VPM.unsafeRead clause 0
       lit2 <- VPM.unsafeRead clause 1
-      GrowVec.push (watches `atLit` lit1) c
-      GrowVec.push (watches `atLit` lit2) c
+      Watches.push watches lit1 c
+      Watches.push watches lit2 c
   return watches
-
-replaceWatch :: (PrimMonad m) => ClauseIdx -> ClauseIdx -> GrowVec.GrowVec (PrimState m) ClauseIdx -> m ()
-replaceWatch old new watches = loop 0 =<< GrowVec.height watches
-  where loop n len
-          | n == len = error "replaced clause not found"
-          | otherwise = do
-              val <- GrowVec.read watches n
-              if val == old
-                 then GrowVec.write watches n new
-                 else loop (n + 1) len
 
 type Level = Int
 
@@ -74,7 +66,7 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise maxGarbage
   | any null formula = emitRup (return []) >> return (Nothing, [])
   | otherwise = do
       db <- buildClauseDb (map (map fromDimacs) formula)
-      watches <- buildWatches nVars db
+      !watches <- buildWatches nVars db
       -- variable -> -1, 0, 1.
       assignment <- newVarMap nVars 0
       varLevel <- newVarMap nVars (0::Level)
@@ -158,7 +150,7 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise maxGarbage
                   return keepWatch
                 else do
                   newWatch <- VPM.read clause replacement
-                  GrowVec.push (watches `atLit` newWatch) c
+                  Watches.push watches newWatch c
                   VPM.swap clause replacement 1
                   return dropWatch
             walk :: ClauseIdx -> ST s Bool
@@ -168,7 +160,7 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise maxGarbage
                 then visitClause c
                 else return keepWatch
 
-          GrowVec.filterM walk (watches `atLit` falseLit)
+          Watches.filterM walk watches falseLit
           readPrimVar conflictRef
 
         checkReasonInvariant :: ClauseIdx -> ST s ()
@@ -208,21 +200,20 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise maxGarbage
               lit2 <- VPM.read clause 1
               lit1Val <- literalValue lit1
               lit2Val <- literalValue lit2
-              lit1Watches <- GrowVec.toList (watches `atLit` lit1)
-              lit2Watches <- GrowVec.toList (watches `atLit` lit2)
+              lit1Watches <- Watches.toList watches lit1
+              lit2Watches <- Watches.toList watches lit2
               assert "first literal must be watched" (c `elem` lit1Watches)
               assert "second literal must be watched" (c `elem` lit2Watches)
               assert "if a watched literal is false, the other watched literal is true." $
                   (lit1Val /= -1 || lit2Val == 1) &&
                   (lit2Val /= -1 || lit1Val == 1)
-          forLitsM_ watches $ \watch -> do
-            GrowVec.forM_ watch $ \c ->
+          Watches.forM_ watches $ \watch -> do
+            VPM.forM_ watch $ \c ->
               do
                 deleted <- isClauseDeleted db c
                 assert "Deleted clause can not be referenced in watchlist" $ not deleted
-          let step s w = (s+) <$> GrowVec.height w
           size2ClauseCount <- readPrimVar size2ClauseCountRef
-          watchedCount <- foldLitsM' step 0 watches
+          watchedCount <- Watches.watchedCount watches
           assert "total two watchers per non-unit clause" $ size2ClauseCount * 2 == watchedCount
 
         checkVarHeap = do
@@ -447,8 +438,8 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise maxGarbage
                   asserting <- GrowVec.read learnedBuffer 0
                   when (len >= 2) $ do
                     secondWatch <- GrowVec.read learnedBuffer 1
-                    GrowVec.push (watches `atLit` asserting) learnedClauseIdx
-                    GrowVec.push (watches `atLit` secondWatch) learnedClauseIdx
+                    Watches.push watches asserting learnedClauseIdx
+                    Watches.push watches secondWatch learnedClauseIdx
                   assign asserting learnedClauseIdx
                   search
             else do
@@ -499,8 +490,7 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise maxGarbage
               -- keep lowest LBDs, with newer clauses (implied through higher indexes) as a tiebreak
               remove = take (length atRisk `div` 2) $ sortOn (\(i, score, _) -> (Down score, i)) atRisk
           forM_ remove $ \(i, _, _) -> deleteClause db i
-          forLitsM_ watches $ \watch -> do
-            GrowVec.filterM (fmap not . isClauseDeleted db) watch
+          Watches.filterAllM (fmap not . isClauseDeleted db) watches
           garbage <- garbageFrac db
           when (garbage >= maxGarbage) $ do
             GrowVec.forM_ trail $ \lit -> do
@@ -514,8 +504,8 @@ cdclCore nVars formula debug emitRup firstPrune pruneRaise maxGarbage
           when (VPM.length clauseSlice >= 2) $ do
             watchedLit1 <- VPM.read clauseSlice 0
             watchedLit2 <- VPM.read clauseSlice 1
-            replaceWatch old new (watches `atLit` watchedLit1)
-            replaceWatch old new (watches `atLit` watchedLit2)
+            Watches.replaceClause watches watchedLit1 old new
+            Watches.replaceClause watches watchedLit2 old new
 
         chooseNextBranch = {-# SCC "chooseNextBranch" #-} do
           popped <- VarHeap.pop varheap
@@ -568,13 +558,16 @@ inspectionTestResult = [$(inspectTest $ mkObligation 'cdcl (NoUseOf
   , 'GrowVec.modify
   , 'GrowVec.forM_
   , 'GrowVec.foldM'
-  , 'GrowVec.filterM
   , 'GrowVec.slice
   , 'GrowVec.truncate
   , 'GrowVec.swap
   , 'GrowVec.borrow
   , 'GrowVec.write
   , 'GrowVec.tail
+  , 'Watches.push
+  , 'Watches.filterM
+  , 'Watches.filterAllM
+  , 'Watches.replaceClause
   , 'borrowClause
   , 'forClausesM_
   ]))]

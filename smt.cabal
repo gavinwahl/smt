@@ -16,7 +16,7 @@ library
   build-depends:   repl-print
   exposed-modules: Bits, Smt, Sudoku, Dimacs, Euf, Circuit, GrowVec, Dpll, Rup,
                    Cdcl, Lits, ClauseDB, VarHeap, Utils, Counters, UnionFind, BVE,
-                   MovingAverage, Int32Stored
+                   MovingAverage, Int32Stored, Watches
   ghc-options:     -interactive-print=Repl.replPrint
 
 test-suite smt

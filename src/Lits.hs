@@ -2,13 +2,11 @@
 
 module Lits (
   Lit, Var, fromDimacs, toDimacs, var, neg, sign, positive, VarMap, newVarMap,
-  readVarMap, writeVarMap, modifyVarMap, LitMap, newLitMap, atLit, allVars,
-  ifoldVarsM', foldLitsM', litMapToList, withSign, varMapToList, forLitsM_,
-  litValue, asLits, asInt32s
+  readVarMap, writeVarMap, modifyVarMap, allVars, ifoldVarsM', withSign,
+  varMapToList, litValue, asLits, asInt32s, litIndexBound, litIndex
 ) where
 
 import Control.Monad.ST
-import qualified Data.Vector.Strict as V
 import Data.Vector.Primitive.Mutable qualified as VPM
 import Data.Primitive.Types
 import Int32Stored
@@ -103,28 +101,12 @@ ifoldVarsM' f b (VarMap vec) = VPM.ifoldM' (\acc i x -> f acc (Var (i + 1)) x) b
 varMapToList :: Prim a => VarMap s a -> ST s [a]
 varMapToList (VarMap vec) = VPM.foldr (:) [] vec
 
--- An immutable array with one element per literal.
-newtype LitMap a = LitMap (V.Vector a)
-
-{-# INLINE newLitMap #-}
-newLitMap :: Monad m => Int -> m a -> m (LitMap a)
-newLitMap nVars x = LitMap <$> V.replicateM (2 * nVars + 2) x -- litIndex starts at 2
-
-{-# INLINE atLit #-}
-atLit :: LitMap a -> Lit -> a
-atLit (LitMap vec) lit = vec V.! litIndex lit
-
 {-# INLINE litIndex #-}
 litIndex :: Lit -> Int
 litIndex (Lit l) = l
 
-{-# INLINE foldLitsM' #-}
-foldLitsM' :: (Monad m) => (a -> b -> m a) -> a -> LitMap b -> m a
-foldLitsM' f b (LitMap vec) = V.foldM' f b vec
-
-{-# INLINE forLitsM_ #-}
-forLitsM_ :: (Monad m) => LitMap a -> (a -> m b) -> m ()
-forLitsM_ (LitMap vec) = V.forM_ vec
-
-litMapToList :: LitMap a -> [a]
-litMapToList (LitMap vec) = V.toList vec
+-- | The literals of variables 1 to nVars have distinct indexes in
+-- [0, litIndexBound nVars).
+{-# INLINE litIndexBound #-}
+litIndexBound :: Int -> Int
+litIndexBound nVars = 2 * nVars + 2
